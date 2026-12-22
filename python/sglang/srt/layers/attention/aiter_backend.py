@@ -185,6 +185,9 @@ from sglang.srt.utils import get_bool_env_var
 
 logger = logging.getLogger(__name__)
 
+# Set by the K2-Horizon model to enable varlen prefill attention.
+K2H_VARLEN_PREFILL = False
+
 # Use aiter mla persist design for fp8-kv cache
 _use_mla_ps_kernel = get_bool_env_var("SGLANG_AITER_MLA_PERSIST", "True")
 
@@ -5695,7 +5698,7 @@ class AiterAttnBackend(AttentionBackend):
                 )
 
             if (
-                os.environ.get("K2H_VARLEN_PREFILL", "0") == "1"
+                K2H_VARLEN_PREFILL
                 and forward_batch.forward_mode.is_extend()
                 and forward_batch.spec_info is None
                 and window_size == (-1, -1)

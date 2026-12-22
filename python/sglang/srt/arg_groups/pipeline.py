@@ -165,6 +165,10 @@ def run_resolution_pipeline(server_args: Any) -> None:
 
     apply_muse_spark_env_defaults(server_args)
 
+    from sglang.srt.arg_groups.k2_horizon_hook import apply_k2_horizon_launch_defaults
+
+    apply_k2_horizon_launch_defaults(server_args)
+
     from sglang.srt.arg_groups.kv_cache_hook import (
         handle_cache_compatibility,
         handle_indexer_kv_cache_compatibility,

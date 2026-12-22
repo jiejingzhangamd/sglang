@@ -314,6 +314,10 @@ def _npu_hccl_comm_name() -> str:
     return backend.get_hccl_comm_name(tp_group.rank)
 
 
+# Models may disable the fused matmul+collective path (e.g. K2-Horizon).
+SP_FUSED_MATMUL = True
+
+
 def sp_fused_matmul_eligible(linear) -> bool:
     """Whether the selected fused matmul+collective path applies.
 
@@ -321,9 +325,7 @@ def sp_fused_matmul_eligible(linear) -> bool:
     path. Both require an unquantized, bias-free bf16/fp16 linear. The decision
     depends only on static layer properties and is identical across TP ranks.
     """
-    import os
-
-    if os.environ.get("K2H_SP_FUSED", "0") != "1":
+    if not SP_FUSED_MATMUL:
         return False
     if linear.bias is not None:
         return False

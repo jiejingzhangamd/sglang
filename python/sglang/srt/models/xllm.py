@@ -29,53 +29,45 @@
 import math
 import os
 
-_K2H_FUSED_TOPK = os.environ.get("K2H_FUSED_TOPK", "1") == "1"
-_K2H_SP_ATTN = os.environ.get("K2H_SP_ATTN", "0") == "1"
-_K2H_PERM_ROPE = os.environ.get("K2H_PERM_ROPE", "1") == "1"
-_K2H_SHARED_STREAM = os.environ.get("K2H_SHARED_STREAM", "0") == "1"
-_K2H_FOLD_SCALE = os.environ.get("K2H_FOLD_SCALE", "1") == "1"
-_K2H_FAST_ROUTER = os.environ.get("K2H_FAST_ROUTER", "1") == "1"
-_K2H_DECODE_MOE = os.environ.get("K2H_DECODE_MOE", "0") == "1"
-_K2H_ROPE_KV = os.environ.get("K2H_ROPE_KV", "0") == "1"
-_K2H_SP_OVL = os.environ.get("K2H_SP_OVL", "0") == "1"
+# K2-Horizon MI355X optimizations. All tuned paths are on by default;
+# set K2H_OPT=0 to fall back to the stock code paths (for A/B comparison).
+_K2H = os.environ.get("K2H_OPT", "1") == "1"
+_K2H_FUSED_TOPK = _K2H
+_K2H_SP_ATTN = _K2H
+_K2H_PERM_ROPE = _K2H
+_K2H_SHARED_STREAM = False
+_K2H_FOLD_SCALE = _K2H
+_K2H_FAST_ROUTER = _K2H
+_K2H_DECODE_MOE = _K2H
+_K2H_ROPE_KV = _K2H
+_K2H_SP_OVL = _K2H
+_K2H_SP_MOE2 = _K2H
 _K2H_SIDE_STREAM = []
-_K2H_NORM_QKV = os.environ.get("K2H_NORM_QKV", "0") == "1"
-_K2H_NORM_QKV_FOLD = os.environ.get("K2H_NORM_QKV_FOLD", "0") == "1"
-_K2H_NORM_ROUTER = os.environ.get("K2H_NORM_ROUTER", "0") == "1"
-_K2H_QKV_ROPE = os.environ.get("K2H_QKV_ROPE", "0") == "1"
-_K2H_DEC_QKV_MAXM = int(os.environ.get("K2H_DEC_QKV_MAXM", "4"))
-_K2H_DEC_NR_MAXM = int(os.environ.get("K2H_DEC_NR_MAXM", "2"))
-_K2H_DEC_MOE_MAXM = int(os.environ.get("K2H_DEC_MOE_MAXM", "2"))
-_K2H_DEC_EG_MAXM = int(os.environ.get("K2H_DEC_EG_MAXM", "16"))
-_K2H_ROUTE_Q = os.environ.get("K2H_ROUTE_Q", "1") == "1"
-_K2H_SKQ_MAXM = int(os.environ.get("K2H_SKQ_MAXM", "64"))
-_K2H_NRQ_MAXM = int(os.environ.get("K2H_NRQ_MAXM", "0"))
-_K2H_SKR_MAXM = int(os.environ.get("K2H_SKR_MAXM", "64"))
-_K2H_SKR_Q = int(os.environ.get("K2H_SKR_Q", "1"))
-_K2H_SHDN_ADD = int(os.environ.get("K2H_SHDN_ADD", "1"))
-_K2H_SKR_EG = int(os.environ.get("K2H_SKR_EG", "1"))
-_K2H_SKR_EG_MIN = int(os.environ.get("K2H_SKR_EG_MIN", "4"))
+_K2H_NORM_QKV = _K2H
+_K2H_NORM_QKV_FOLD = False
+_K2H_NORM_ROUTER = _K2H
+_K2H_QKV_ROPE = _K2H
+# Batch-size (M) thresholds for the decode kernels.
+_K2H_DEC_QKV_MAXM = 4
+_K2H_DEC_NR_MAXM = 2
+_K2H_DEC_MOE_MAXM = 2
+_K2H_DEC_EG_MAXM = 16
+_K2H_ROUTE_Q = True
+_K2H_SKQ_MAXM = 64 if _K2H else 0
+_K2H_NRQ_MAXM = 0
+_K2H_SKR_MAXM = 64 if _K2H else 0
+_K2H_SKR_Q = 1
+_K2H_SHDN_ADD = 1
+_K2H_SKR_EG = 1
+_K2H_SKR_EG_MIN = 4
+# Tuned kernel configs.
 _K2H_SKR_CFG = dict(splitk=32, bk=64, rb=16)
 _K2H_SKQ_CFG = dict(splitk=16, bk=64)
-if os.environ.get("K2H_SKQ_CFG"):
-    import json as _json3
-    _K2H_SKQ_CFG = _json3.loads(os.environ["K2H_SKQ_CFG"])
 _K2H_EG_CFG = dict(splitk=12, up_stages=1, preq=True, static=True, rb_dn=16, down_warps=1, dstatic=True)
-if os.environ.get("K2H_EG_CFG"):
-    import json as _json2
-    _K2H_EG_CFG = _json2.loads(os.environ["K2H_EG_CFG"])
 _K2H_DM_CFG1 = dict(splitk=6, rb_up=32, rb_dn=32, up_warps=2, down_warps=2)
 _K2H_DM_CFG2 = dict(splitk=12, rb_up=32, rb_dn=32, up_warps=1, down_warps=1, up_stages=1, down_stages=2)
-if os.environ.get("K2H_DM_CFG1"):
-    import json as _json
-    _K2H_DM_CFG1 = _json.loads(os.environ["K2H_DM_CFG1"])
-if os.environ.get("K2H_DM_CFG2"):
-    import json as _json
-    _K2H_DM_CFG2 = _json.loads(os.environ["K2H_DM_CFG2"])
-if os.environ.get("K2H_DM_OLD", "0") == "1":
-    _K2H_DM_CFG1 = _K2H_DM_CFG2 = dict(splitk=6, rb_up=32, rb_dn=32, up_warps=2, down_warps=2)
-_K2H_MOE_OVL = int(os.environ.get("K2H_MOE_OVL", "0"))
-_K2H_MOE_OVL_MIN = int(os.environ.get("K2H_MOE_OVL_MIN", "8192"))
+_K2H_MOE_OVL = 0
+_K2H_MOE_OVL_MIN = 8192
 _K2H_COMM_STREAM = None
 _K2H_ALT_STREAM = None
 
@@ -1186,69 +1178,13 @@ class XllmSparseMoeBlock(nn.Module):
         from sglang.srt.layers import layernorm_sp as SP
 
         x_s = _k2h_sp_padmask(x_s)
-        _dbg = os.environ.get("K2H_SPDBG", "0")
-        if _dbg == "8":
-            from sglang.srt.runtime_context import get_forward as _gf
-
-            xf = SP.all_gather_token_rows(x_s)
-            with _gf().scoped(sp_active=False):
-                out = self._forward_router_experts(xf)
-            gu, dw = self._k2h_shared_full()
-            sh = F.linear(self.shared_experts.act_fn(F.linear(x_s, gu)), dw)
-            r = SP.reduce_scatter_token_rows(out)
-            r += sh
-            return r
-        if _dbg != "0":
-            xf = SP.all_gather_token_rows(x_s)
-            if _dbg == "2":
-                lg = self.gate(xf)
-                to = self.topk(xf, lg)
-                wf = to.topk_weights.float()
-                idsf = to.topk_ids.to(torch.int32)
-            else:
-                lg = self.gate(x_s)
-                to = self.topk(x_s, lg)
-                wf = SP.all_gather_token_rows(to.topk_weights.float().contiguous())
-                idsf = SP.all_gather_token_rows(to.topk_ids.to(torch.int32).contiguous())
-            if self.router_scaling_factor != 1.0 and not getattr(self, "_k2h_scale_folded", False):
-                wf = wf * self.router_scaling_factor
-            ex = self.experts
-            out = _aiter_fused_moe(
-                xf, ex.w13_weight, ex.w2_weight, wf, idsf,
-                expert_mask=getattr(ex.dispatcher, "expert_mask_gpu", None),
-                activation=ActivationType.Silu, quant_type=QuantType.per_128x128,
-                w1_scale=ex.w13_weight_scale, w2_scale=ex.w2_weight_scale,
-                dtype=torch.bfloat16,
-            )
-            if _dbg == "3":
-                from sglang.srt.runtime_context import get_forward as _gf
-                with _gf().scoped(sp_active=False):
-                    out = out + self.shared_experts(xf)
-                return SP.reduce_scatter_token_rows(out)
-            gu, dw = self._k2h_shared_full()
-            sh = F.linear(self.shared_experts.act_fn(F.linear(x_s, gu)), dw)
-            r = SP.reduce_scatter_token_rows(out)
-            r += sh
-            return r
         logits = self.gate(x_s)
-        if os.environ.get("K2H_SP_FGATE", "0") == "1":
-            from sglang.kernels.ops.moe.moe_fused_gate import moe_fused_gate
-
-            w, ids = moe_fused_gate(
-                logits, self.gate.bias, self.topk.topk_config.top_k,
-                scoring_func="sigmoid", renormalize=True,
-                routed_scaling_factor=self.router_scaling_factor,
-                apply_routed_scaling_factor_on_output=False,
-            )
-            w = w.float()
-            ids = ids.to(torch.int32)
+        if _K2H_FUSED_TOPK:
+            topk_output = self.topk(x_s, logits)
         else:
-            if _K2H_FUSED_TOPK:
-                topk_output = self.topk(x_s, logits)
-            else:
-                topk_output = self.topk.forward_native(x_s, logits)
-            w = topk_output.topk_weights.float()
-            ids = topk_output.topk_ids.to(torch.int32)
+            topk_output = self.topk.forward_native(x_s, logits)
+        w = topk_output.topk_weights.float()
+        ids = topk_output.topk_ids.to(torch.int32)
         if self.router_scaling_factor != 1.0 and not getattr(self, "_k2h_scale_folded", False):
             w = w * self.router_scaling_factor
         q_s, sc_s = get_hip_quant(QuantType.per_1x128)(x_s, quant_dtype=aiter.dtypes.fp8)
@@ -2090,9 +2026,9 @@ class XllmMoVAAttention(_XllmMoVAAttentionBase):
         return self.v_experts(hidden_states, routing_weights, selected_values)
 
 
-_K2H_SP_SPLIT = int(os.environ.get("K2H_SP_SPLIT", "1"))
-_K2H_SP_SPLIT_MIN = int(os.environ.get("K2H_SP_SPLIT_MIN", "16384"))
-_K2H_SP_PADMASK = os.environ.get("K2H_SP_PADMASK", "0") == "1"
+_K2H_SP_SPLIT = 1
+_K2H_SP_SPLIT_MIN = 16384
+_K2H_SP_PADMASK = False
 
 
 _K2H_PM_LOG = []
@@ -2274,7 +2210,7 @@ class XllmDecoderLayer(nn.Module):
         elif _k2h_sp_moe():
             from sglang.srt.layers import layernorm_sp
 
-            if os.environ.get("K2H_SP_MOE2", "0") == "1":
+            if _K2H_SP_MOE2:
                 hidden_states = self.mlp._k2h_sp_forward(hidden_states)
             else:
                 hidden_states = layernorm_sp.run_replicated_token_rows(
@@ -2749,7 +2685,28 @@ class K2HorizonForCausalLM(XllmForCausalLM):
         prefix: str = "",
     ) -> None:
         _normalize_k2_horizon_config(config)
+        if _K2H:
+            _k2h_enable_global_paths()
         super().__init__(config, quant_config=quant_config, prefix=prefix)
+
+
+def _k2h_enable_global_paths():
+    """Turn on the K2-Horizon specific paths that live outside this file."""
+    try:
+        import aiter
+
+        # Force the CK 2-stage block-fp8 MoE; the asm 1-stage kernel is ~2x
+        # slower at prefill sizes for this model's shapes.
+        aiter.fmoe_fp8_blockscale_g1u1_has_kernel = lambda *a, **k: 0
+    except Exception:
+        pass
+    from sglang.srt.layers import layernorm_sp
+    from sglang.srt.layers.attention import aiter_backend
+
+    # Varlen prefill attention (no per-request padding).
+    aiter_backend.K2H_VARLEN_PREFILL = True
+    # The fused all-gather + matmul path is slower than the unfused one here.
+    layernorm_sp.SP_FUSED_MATMUL = False
 
 
 EntryClass = [XllmForCausalLM, K2HorizonForCausalLM]
@@ -2874,7 +2831,7 @@ def _k2h_prebuild_sp(model):
                 if getattr(d, "use_aiter_moe_runner", False):
                     d.expert_mask_gpu = ((mp >= 0) & (mp < d.num_local_experts)).to(torch.int32)
                 n += 1
-        if os.environ.get("K2H_SP_MOE2", "0") == "1" and isinstance(m, XllmSparseMoeBlock):
+        if _K2H_SP_MOE2 and isinstance(m, XllmSparseMoeBlock):
             m._k2h_shared_full()
             n += 1
         if _K2H_SP_ATTN and isinstance(m, XllmAttention):

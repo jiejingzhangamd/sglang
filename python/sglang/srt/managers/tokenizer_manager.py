@@ -29,7 +29,10 @@ import sys
 import threading
 import time
 
-_K2H_COALESCE_MS = float(os.environ.get("K2H_COALESCE_MS", "0") or 0)
+# K2-Horizon tokenizer-side optimizations (parallel tokenization of long
+# prompts, batched send to the scheduler). Set K2H_OPT=0 to disable.
+_K2H_OPT = os.environ.get("K2H_OPT", "1") == "1"
+_K2H_PAR_TOK_MIN_CHARS = 16384
 import traceback
 from array import array
 from collections import deque
@@ -1080,7 +1083,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                     state = self.rid_to_state[obj.rid]
                     if obj.return_prompt_token_ids:
                         state.prompt_token_ids = list(tokenized_obj.input_ids)
-                    if _K2H_COALESCE_MS != 0.0:
+                    if self._k2h_enabled():
                         await self._k2h_coalesced_send(tokenized_obj)
                     else:
                         await self._send_one_request(tokenized_obj)
@@ -1187,9 +1190,9 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             not use_async_tokenizer
             and not is_cross_encoder
             and input_format == InputFormat.SINGLE_STRING
-            and os.environ.get("K2H_PAR_TOK", "0") == "1"
+            and self._k2h_enabled()
             and isinstance(tokenizer_input[0], str)
-            and len(tokenizer_input[0]) >= int(os.environ.get("K2H_PAR_TOK_MIN_CHARS", "16384"))
+            and len(tokenizer_input[0]) >= _K2H_PAR_TOK_MIN_CHARS
         ):
             from sglang.srt.managers.k2h_par_tok import par_encode
 
@@ -1999,6 +2002,17 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             )
         )
 
+    def _k2h_enabled(self) -> bool:
+        on = self.__dict__.get("_k2h_on")
+        if on is None:
+            archs = getattr(self.model_config.hf_config, "architectures", None) or []
+            on = _K2H_OPT and "K2HorizonForCausalLM" in archs
+            if on:
+                # Parallel tokenization relies on the tokenizers thread pool.
+                os.environ.setdefault("TOKENIZERS_PARALLELISM", "true")
+            self._k2h_on = on
+        return on
+
     async def _k2h_coalesced_send(self, tokenized_obj):
         pend = self.__dict__.setdefault("_k2h_pending", [])
         pend.append(tokenized_obj)
@@ -2006,11 +2020,9 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             return
         self._k2h_flushing = True
         try:
-            if _K2H_COALESCE_MS > 0:
-                await asyncio.sleep(_K2H_COALESCE_MS / 1000.0)
-            else:
-                for _ in range(3):
-                    await asyncio.sleep(0)
+            # Yield a few times so concurrently arriving requests join the batch.
+            for _ in range(3):
+                await asyncio.sleep(0)
         finally:
             self._k2h_flushing = False
             batch = pend[:]

@@ -28,16 +28,6 @@ from sglang.srt.layers.quantization.utils import (
 )
 from sglang.srt.layers.utils.common import set_weight_attrs
 from sglang.srt.utils import get_bool_env_var, is_hip
-import os
-
-# --- k2h: force CK 2-stage block-fp8 MoE (asm 1-stage is ~2x slower at prefill sizes)
-if os.environ.get("K2H_MOE_2STAGE", "0") == "1":
-    try:
-        import aiter as _k2h_aiter
-        _k2h_aiter.fmoe_fp8_blockscale_g1u1_has_kernel = lambda *a, **k: 0
-    except Exception:
-        pass
-
 
 if TYPE_CHECKING:
     from sglang.srt.layers.moe.fused_moe_triton import FusedMoE
@@ -50,7 +40,7 @@ __all__ = ["CompressedTensorsW8A8Fp8MoE"]
 
 _is_hip = is_hip()
 _use_aiter = get_bool_env_var("SGLANG_USE_AITER") and _is_hip
-_aiter_block_moe = _use_aiter and get_bool_env_var("K2H_AITER_BLOCK_MOE", "true")
+_aiter_block_moe = _use_aiter
 
 if _use_aiter:
     from aiter.ops.shuffle import shuffle_weight
