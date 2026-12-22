@@ -639,7 +639,7 @@ def _paged_prefill_asm_supports_gqa(num_q_heads: int, num_kv_heads: int) -> bool
 _AITER_PARTITION_SIZE_ROCM = 256
 # (graph variant label, longest request it serves), run with limit / 256 partitions;
 # aiter JIT-builds a reduce kernel per ceil(partitions / 64), so eager uses only these.
-_DECODE_PARTITION_BUCKETS = (("p16", 4096), ("p128", 32768))
+_DECODE_PARTITION_BUCKETS = (("p16", 4096), ("p128", 32768), ("p576", 147456))
 _DECODE_PARTITION_FALLBACK = "pmax"
 
 # Query rows one asm-prefill work tile covers. The scheduler, the partial
@@ -2875,7 +2875,7 @@ class AiterAttnBackend(AttentionBackend):
         buckets = [
             (label, limit, limit // _AITER_PARTITION_SIZE_ROCM)
             for label, limit in _DECODE_PARTITION_BUCKETS
-            if 4 * (limit // _AITER_PARTITION_SIZE_ROCM) <= self.max_num_partitions
+            if 2 * (limit // _AITER_PARTITION_SIZE_ROCM) <= self.max_num_partitions
         ]
         return (*buckets, fallback)
 
@@ -5693,6 +5693,42 @@ class AiterAttnBackend(AttentionBackend):
                     k_descale,
                     v_descale,
                 )
+
+            if (
+                os.environ.get("K2H_VARLEN_PREFILL", "0") == "1"
+                and forward_batch.forward_mode.is_extend()
+                and forward_batch.spec_info is None
+                and window_size == (-1, -1)
+                and sinks is None
+                and self.logits_soft_cap == 0.0
+                and layer.qk_head_dim == 128
+                and layer.v_head_dim == 128
+                and self.kv_cache_dtype == torch.bfloat16
+                and q.dtype == torch.bfloat16
+                and not self.kv_cache_is_vectorized_5d
+                and self.forward_metadata.max_kv_len is not None
+            ):
+                k_cache, v_cache = self.kv_layers.read(layer.layer_id).kv()
+                tok_idx, cu_k = self._asm_context_prefill_indices(
+                    forward_batch, forward_batch.batch_size, k_cache.shape[0]
+                )
+                if tok_idx is not None and k_cache.dim() == 3:
+                    k_gather = k_cache.index_select(0, tok_idx)
+                    v_gather = v_cache.index_select(0, tok_idx)
+                    o = flash_attn_varlen_func(
+                        q.contiguous().view(-1, layer.tp_q_head_num, 128),
+                        k_gather,
+                        v_gather,
+                        self.forward_metadata.qo_indptr[:bs0],
+                        cu_k,
+                        self.forward_metadata.max_q_len,
+                        int(self.forward_metadata.max_kv_len),
+                        softmax_scale=layer.scaling,
+                        causal=True,
+                    )
+                    if isinstance(o, (tuple, list)):
+                        o = o[0]
+                    return o.reshape(-1, layer.tp_q_head_num * 128)
 
             # NHD path — original aiter paged batch_prefill.
             # TODO kkhuang-amd need to remove it when mha_batch_prefill_func support fp8-kv

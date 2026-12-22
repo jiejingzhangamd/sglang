@@ -53,6 +53,8 @@ MUSE_SP_ARCHITECTURES = frozenset({"MuseSparkForConditionalGeneration"})
 SP_SUPPORTED_ARCHITECTURES = MUSE_SP_ARCHITECTURES | frozenset(
     {
         "Qwen3ForCausalLM",
+        "K2HorizonForCausalLM",
+        "XllmForCausalLM",
         "Qwen4ExpForCausalLM",
         "Qwen4ExpForConditionalGeneration",
     }
@@ -319,6 +321,10 @@ def sp_fused_matmul_eligible(linear) -> bool:
     path. Both require an unquantized, bias-free bf16/fp16 linear. The decision
     depends only on static layer properties and is identical across TP ranks.
     """
+    import os
+
+    if os.environ.get("K2H_SP_FUSED", "0") != "1":
+        return False
     if linear.bias is not None:
         return False
     from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod

@@ -28,6 +28,16 @@ from sglang.srt.layers.quantization.utils import (
 )
 from sglang.srt.layers.utils.common import set_weight_attrs
 from sglang.srt.utils import get_bool_env_var, is_hip
+import os
+
+# --- k2h: force CK 2-stage block-fp8 MoE (asm 1-stage is ~2x slower at prefill sizes)
+if os.environ.get("K2H_MOE_2STAGE", "0") == "1":
+    try:
+        import aiter as _k2h_aiter
+        _k2h_aiter.fmoe_fp8_blockscale_g1u1_has_kernel = lambda *a, **k: 0
+    except Exception:
+        pass
+
 
 if TYPE_CHECKING:
     from sglang.srt.layers.moe.fused_moe_triton import FusedMoE
@@ -40,6 +50,7 @@ __all__ = ["CompressedTensorsW8A8Fp8MoE"]
 
 _is_hip = is_hip()
 _use_aiter = get_bool_env_var("SGLANG_USE_AITER") and _is_hip
+_aiter_block_moe = _use_aiter and get_bool_env_var("K2H_AITER_BLOCK_MOE", "true")
 
 if _use_aiter:
     from aiter.ops.shuffle import shuffle_weight
@@ -338,6 +349,24 @@ class CompressedTensorsW8A8Fp8MoE(CompressedTensorsMoEScheme):
 
         if (
             self.weight_quant.strategy == QuantizationStrategy.BLOCK
+            and _use_aiter
+            and self.runner.runner_backend.is_aiter()
+        ):
+            with torch.no_grad():
+                layer.w13_weight = torch.nn.Parameter(
+                    shuffle_weight(layer.w13_weight.data.contiguous(), (16, 16)),
+                    requires_grad=False,
+                )
+                layer.w13_weight.is_shuffled = True
+                layer.w2_weight = torch.nn.Parameter(
+                    shuffle_weight(layer.w2_weight.data.contiguous(), (16, 16)),
+                    requires_grad=False,
+                )
+                layer.w2_weight.is_shuffled = True
+                torch.cuda.empty_cache()
+
+        if (
+            self.weight_quant.strategy == QuantizationStrategy.BLOCK
             and self.use_flashinfer_trtllm
         ):
             layer.w13_weight = torch.nn.Parameter(
@@ -357,7 +386,13 @@ class CompressedTensorsW8A8Fp8MoE(CompressedTensorsMoEScheme):
         if moe_runner_backend.is_auto():
             if (
                 _use_aiter
-                and self.weight_quant.strategy == QuantizationStrategy.CHANNEL
+                and (
+                    self.weight_quant.strategy == QuantizationStrategy.CHANNEL
+                    or (
+                        _aiter_block_moe
+                        and self.weight_quant.strategy == QuantizationStrategy.BLOCK
+                    )
+                )
                 and get_moe_a2a_backend().supports_aiter()
             ):
                 moe_runner_backend = MoeRunnerBackend.AITER
@@ -393,14 +428,20 @@ class CompressedTensorsW8A8Fp8MoE(CompressedTensorsMoEScheme):
             )
 
             assert not moe_runner_config.no_combine, "unsupported"
+            is_block = self.weight_quant.strategy == QuantizationStrategy.BLOCK
             quant_info = AiterMoeQuantInfo(
                 w13_weight=layer.w13_weight,
                 w2_weight=layer.w2_weight,
-                quant_type=AiterQuantType.PER_TOKEN,
+                quant_type=(
+                    AiterQuantType.PER_128X128
+                    if is_block
+                    else AiterQuantType.PER_TOKEN
+                ),
                 w13_scale=layer.w13_weight_scale,
                 w2_scale=layer.w2_weight_scale,
-                a13_scale=layer.w13_input_scale,
-                a2_scale=layer.w2_input_scale,
+                a13_scale=None if is_block else layer.w13_input_scale,
+                a2_scale=None if is_block else layer.w2_input_scale,
+                expert_mask=getattr(layer.dispatcher, "expert_mask_gpu", None),
             )
             return self.runner.run(dispatch_output, quant_info)
         elif self.weight_quant.strategy == QuantizationStrategy.BLOCK:

@@ -715,6 +715,8 @@ class GroupCoordinator:
         always emit the out-of-place op with method "auto" and resolve the
         method at runtime inside the op.
         """
+        if getattr(input_, "_k2h_reduced", False):
+            return input_
         # Bypass the function if we are using only 1 GPU.
         if self.world_size == 1:
             return input_

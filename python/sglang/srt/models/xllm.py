@@ -27,6 +27,80 @@
 """Inference-only xLLM K2MoE and MoVA models compatible with HF weights."""
 
 import math
+import os
+
+_K2H_FUSED_TOPK = os.environ.get("K2H_FUSED_TOPK", "1") == "1"
+_K2H_SP_ATTN = os.environ.get("K2H_SP_ATTN", "0") == "1"
+_K2H_PERM_ROPE = os.environ.get("K2H_PERM_ROPE", "1") == "1"
+_K2H_SHARED_STREAM = os.environ.get("K2H_SHARED_STREAM", "0") == "1"
+_K2H_FOLD_SCALE = os.environ.get("K2H_FOLD_SCALE", "1") == "1"
+_K2H_FAST_ROUTER = os.environ.get("K2H_FAST_ROUTER", "1") == "1"
+_K2H_DECODE_MOE = os.environ.get("K2H_DECODE_MOE", "0") == "1"
+_K2H_ROPE_KV = os.environ.get("K2H_ROPE_KV", "0") == "1"
+_K2H_SP_OVL = os.environ.get("K2H_SP_OVL", "0") == "1"
+_K2H_SIDE_STREAM = []
+_K2H_NORM_QKV = os.environ.get("K2H_NORM_QKV", "0") == "1"
+_K2H_NORM_QKV_FOLD = os.environ.get("K2H_NORM_QKV_FOLD", "0") == "1"
+_K2H_NORM_ROUTER = os.environ.get("K2H_NORM_ROUTER", "0") == "1"
+_K2H_QKV_ROPE = os.environ.get("K2H_QKV_ROPE", "0") == "1"
+_K2H_DEC_QKV_MAXM = int(os.environ.get("K2H_DEC_QKV_MAXM", "4"))
+_K2H_DEC_NR_MAXM = int(os.environ.get("K2H_DEC_NR_MAXM", "2"))
+_K2H_DEC_MOE_MAXM = int(os.environ.get("K2H_DEC_MOE_MAXM", "2"))
+_K2H_DEC_EG_MAXM = int(os.environ.get("K2H_DEC_EG_MAXM", "16"))
+_K2H_ROUTE_Q = os.environ.get("K2H_ROUTE_Q", "1") == "1"
+_K2H_SKQ_MAXM = int(os.environ.get("K2H_SKQ_MAXM", "64"))
+_K2H_NRQ_MAXM = int(os.environ.get("K2H_NRQ_MAXM", "0"))
+_K2H_SKR_MAXM = int(os.environ.get("K2H_SKR_MAXM", "64"))
+_K2H_SKR_Q = int(os.environ.get("K2H_SKR_Q", "1"))
+_K2H_SHDN_ADD = int(os.environ.get("K2H_SHDN_ADD", "1"))
+_K2H_SKR_EG = int(os.environ.get("K2H_SKR_EG", "1"))
+_K2H_SKR_EG_MIN = int(os.environ.get("K2H_SKR_EG_MIN", "4"))
+_K2H_SKR_CFG = dict(splitk=32, bk=64, rb=16)
+_K2H_SKQ_CFG = dict(splitk=16, bk=64)
+if os.environ.get("K2H_SKQ_CFG"):
+    import json as _json3
+    _K2H_SKQ_CFG = _json3.loads(os.environ["K2H_SKQ_CFG"])
+_K2H_EG_CFG = dict(splitk=12, up_stages=1, preq=True, static=True, rb_dn=16, down_warps=1, dstatic=True)
+if os.environ.get("K2H_EG_CFG"):
+    import json as _json2
+    _K2H_EG_CFG = _json2.loads(os.environ["K2H_EG_CFG"])
+_K2H_DM_CFG1 = dict(splitk=6, rb_up=32, rb_dn=32, up_warps=2, down_warps=2)
+_K2H_DM_CFG2 = dict(splitk=12, rb_up=32, rb_dn=32, up_warps=1, down_warps=1, up_stages=1, down_stages=2)
+if os.environ.get("K2H_DM_CFG1"):
+    import json as _json
+    _K2H_DM_CFG1 = _json.loads(os.environ["K2H_DM_CFG1"])
+if os.environ.get("K2H_DM_CFG2"):
+    import json as _json
+    _K2H_DM_CFG2 = _json.loads(os.environ["K2H_DM_CFG2"])
+if os.environ.get("K2H_DM_OLD", "0") == "1":
+    _K2H_DM_CFG1 = _K2H_DM_CFG2 = dict(splitk=6, rb_up=32, rb_dn=32, up_warps=2, down_warps=2)
+_K2H_MOE_OVL = int(os.environ.get("K2H_MOE_OVL", "0"))
+_K2H_MOE_OVL_MIN = int(os.environ.get("K2H_MOE_OVL_MIN", "8192"))
+_K2H_COMM_STREAM = None
+_K2H_ALT_STREAM = None
+
+
+def _k2h_alt_stream():
+    global _K2H_ALT_STREAM
+    if _K2H_ALT_STREAM is None:
+        _K2H_ALT_STREAM = torch.cuda.Stream()
+    return _K2H_ALT_STREAM
+
+
+def _k2h_perm_rope_ok(head_dim, rope_head_dim):
+    return _K2H_PERM_ROPE and rope_head_dim * 2 == head_dim and head_dim % 4 == 0
+
+
+def _k2h_perm_qk_rows(w, head_dim):
+    # Per head [a|b|c|d] (quarters) -> [a|c|b|d]: the xLLM interleaved partial
+    # rope becomes plain neox rope on the first head_dim/2 dims. q and k get the
+    # same per-head permutation, so q.k (and attention) is unchanged.
+    rows = w.shape[0]
+    return (
+        w.view(rows // head_dim, 4, head_dim // 4, *w.shape[1:])[:, [0, 2, 1, 3]]
+        .reshape(w.shape)
+        .contiguous()
+    )
 from contextlib import nullcontext
 from functools import partial
 from typing import Any, Dict, Iterable, Optional, Tuple, Union
@@ -860,10 +934,45 @@ class XllmMLP(nn.Module):
     def forward(
         self,
         x,
+        add_to=None,
     ):
-        gate_up, _ = self.gate_up_proj(x)
-        x = self.act_fn(gate_up)
+        w = self.gate_up_proj.weight
+        if (
+            _K2H_SKR_MAXM
+            and isinstance(x, torch.Tensor)
+            and x.dim() == 2
+            and 4 < x.shape[0] <= _K2H_SKR_MAXM
+            and x.dtype == torch.bfloat16
+            and w.dtype == torch.bfloat16
+            and w.shape[0] <= 1024
+            and getattr(self.gate_up_proj, "bias", None) is None
+        ):
+            from sglang.srt.models.k2h_skinny import skinny_linear_act
+
+            # split-K gate_up GEMM whose reduce applies SiluAndMul
+            x = skinny_linear_act(x.contiguous(), w, **_K2H_SKR_CFG)
+            wd = self.down_proj.weight
+            if (
+                add_to is not None
+                and not self.down_proj.reduce_results
+                and wd.dtype == torch.bfloat16
+                and wd.shape[1] <= 256
+                and wd.shape[0] % 64 == 0
+                and add_to.is_contiguous()
+                and add_to.shape == (x.shape[0], wd.shape[0])
+                and add_to.dtype == torch.bfloat16
+            ):
+                from sglang.srt.models.k2h_skinny import down_add_
+
+                # down GEMM + `add_to += shared` in one kernel
+                return down_add_(x, wd, add_to, bn=64)
+        else:
+            gate_up, _ = self.gate_up_proj(x)
+            x = self.act_fn(gate_up)
         x, _ = self.down_proj(x)
+        if add_to is not None:
+            add_to += x
+            return add_to
         return x
 
 
@@ -1023,12 +1132,345 @@ class XllmSparseMoeBlock(nn.Module):
 
         return final_hidden_states
 
+    def _k2h_decode_ok(self):
+        ok = getattr(self, "_k2h_dec_ok", None)
+        if ok is None:
+            ex = self.experts
+            w13 = getattr(ex, "w13_weight", None)
+            ok = (
+                hasattr(self, "_k2h_scale_folded")
+                and self.shared_experts is not None
+                and self.gate.source_router_gemm_partitions is None
+                and self.gate.bias is not None
+                and self.topk.topk_config.scoring_func == "sigmoid"
+                and self.topk.topk_config.renormalize
+                and w13 is not None
+                and getattr(w13, "is_shuffled", False)
+                and w13.dtype == torch.float8_e4m3fn
+                and getattr(ex, "w13_weight_scale", None) is not None
+                and ex.w13_weight_scale.dtype == torch.float32
+                and ex.w13_weight_scale.dim() == 3
+                and not getattr(self.shared_experts.gate_up_proj.weight, "is_shuffled", False)
+                and self.shared_experts.gate_up_proj.weight.dtype == torch.bfloat16
+                and self.shared_experts.down_proj.weight.dtype == torch.bfloat16
+                and w13.shape[0] == getattr(ex, "num_local_experts", -1)
+            )
+            self._k2h_dec_ok = ok
+            if ok:
+                self._k2h_e0 = ex.moe_ep_rank * w13.shape[0]
+        return ok
+
+    def _k2h_shared_full(self):
+        w = getattr(self, "_k2h_sh_full", None)
+        if w is None:
+            from sglang.srt.distributed import get_tp_group
+
+            g = get_tp_group()
+            se = self.shared_experts
+            gu = se.gate_up_proj.weight.contiguous()
+            ns = gu.shape[0] // 2
+            tp = g.world_size
+            gu_all = g.all_gather(gu, dim=0).view(tp, 2, ns, gu.shape[1])
+            full_gu = torch.cat(
+                [gu_all[:, 0].reshape(tp * ns, -1), gu_all[:, 1].reshape(tp * ns, -1)], 0
+            ).contiguous()
+            full_d = g.all_gather(se.down_proj.weight.contiguous(), dim=-1).contiguous()
+            w = self._k2h_sh_full = (full_gu, full_d)
+        return w
+
+    def _k2h_sp_forward(self, x_s: torch.Tensor):
+        import aiter
+        from aiter import ActivationType, QuantType, get_hip_quant
+        from aiter.fused_moe import fused_moe as _aiter_fused_moe
+
+        from sglang.srt.layers import layernorm_sp as SP
+
+        x_s = _k2h_sp_padmask(x_s)
+        _dbg = os.environ.get("K2H_SPDBG", "0")
+        if _dbg == "8":
+            from sglang.srt.runtime_context import get_forward as _gf
+
+            xf = SP.all_gather_token_rows(x_s)
+            with _gf().scoped(sp_active=False):
+                out = self._forward_router_experts(xf)
+            gu, dw = self._k2h_shared_full()
+            sh = F.linear(self.shared_experts.act_fn(F.linear(x_s, gu)), dw)
+            r = SP.reduce_scatter_token_rows(out)
+            r += sh
+            return r
+        if _dbg != "0":
+            xf = SP.all_gather_token_rows(x_s)
+            if _dbg == "2":
+                lg = self.gate(xf)
+                to = self.topk(xf, lg)
+                wf = to.topk_weights.float()
+                idsf = to.topk_ids.to(torch.int32)
+            else:
+                lg = self.gate(x_s)
+                to = self.topk(x_s, lg)
+                wf = SP.all_gather_token_rows(to.topk_weights.float().contiguous())
+                idsf = SP.all_gather_token_rows(to.topk_ids.to(torch.int32).contiguous())
+            if self.router_scaling_factor != 1.0 and not getattr(self, "_k2h_scale_folded", False):
+                wf = wf * self.router_scaling_factor
+            ex = self.experts
+            out = _aiter_fused_moe(
+                xf, ex.w13_weight, ex.w2_weight, wf, idsf,
+                expert_mask=getattr(ex.dispatcher, "expert_mask_gpu", None),
+                activation=ActivationType.Silu, quant_type=QuantType.per_128x128,
+                w1_scale=ex.w13_weight_scale, w2_scale=ex.w2_weight_scale,
+                dtype=torch.bfloat16,
+            )
+            if _dbg == "3":
+                from sglang.srt.runtime_context import get_forward as _gf
+                with _gf().scoped(sp_active=False):
+                    out = out + self.shared_experts(xf)
+                return SP.reduce_scatter_token_rows(out)
+            gu, dw = self._k2h_shared_full()
+            sh = F.linear(self.shared_experts.act_fn(F.linear(x_s, gu)), dw)
+            r = SP.reduce_scatter_token_rows(out)
+            r += sh
+            return r
+        logits = self.gate(x_s)
+        if os.environ.get("K2H_SP_FGATE", "0") == "1":
+            from sglang.kernels.ops.moe.moe_fused_gate import moe_fused_gate
+
+            w, ids = moe_fused_gate(
+                logits, self.gate.bias, self.topk.topk_config.top_k,
+                scoring_func="sigmoid", renormalize=True,
+                routed_scaling_factor=self.router_scaling_factor,
+                apply_routed_scaling_factor_on_output=False,
+            )
+            w = w.float()
+            ids = ids.to(torch.int32)
+        else:
+            if _K2H_FUSED_TOPK:
+                topk_output = self.topk(x_s, logits)
+            else:
+                topk_output = self.topk.forward_native(x_s, logits)
+            w = topk_output.topk_weights.float()
+            ids = topk_output.topk_ids.to(torch.int32)
+        if self.router_scaling_factor != 1.0 and not getattr(self, "_k2h_scale_folded", False):
+            w = w * self.router_scaling_factor
+        q_s, sc_s = get_hip_quant(QuantType.per_1x128)(x_s, quant_dtype=aiter.dtypes.fp8)
+        gu, dw = self._k2h_shared_full()
+        if not _K2H_SP_OVL:
+            sh = F.linear(self.shared_experts.act_fn(F.linear(x_s, gu)), dw)
+        ts = x_s.shape[0]
+        nq = q_s.shape[1]
+        sc_b = sc_s.contiguous().view(torch.uint8).view(ts, -1)
+        nsc = sc_b.shape[1]
+        nk = ids.shape[1] * 4
+        pk = torch.empty((ts, nq + nsc + 2 * nk), dtype=torch.uint8, device=x_s.device)
+        pk[:, :nq] = q_s.view(torch.uint8)
+        pk[:, nq:nq + nsc] = sc_b
+        pk[:, nq + nsc:nq + nsc + nk] = ids.contiguous().view(torch.uint8)
+        pk[:, nq + nsc + nk:] = w.contiguous().view(torch.uint8)
+        g = SP.all_gather_token_rows(pk.view(torch.bfloat16)).view(torch.uint8)
+        _S = _K2H_SP_SPLIT
+        if (
+            _S > 1 and ts % _S == 0 and g.shape[0] >= _K2H_SP_SPLIT_MIN
+            and not torch.cuda.is_current_stream_capturing() and not _K2H_EXP_COUNT
+        ):
+            import torch.distributed as dist
+            from sglang.srt.distributed import get_tp_group
+
+            tp = g.shape[0] // ts
+            sub = ts // _S
+            ex = self.experts
+            cur = torch.cuda.current_stream()
+            if not _K2H_SIDE_STREAM:
+                _K2H_SIDE_STREAM.append(torch.cuda.Stream())
+            side = _K2H_SIDE_STREAM[0]
+            side.wait_stream(cur)
+            with torch.cuda.stream(side):
+                sh = F.linear(self.shared_experts.act_fn(F.linear(x_s, gu)), dw)
+            x_s.record_stream(side)
+            gv = g.view(tp, _S, sub, g.shape[1])
+            pg = get_tp_group().device_group
+            rs, works = [], []
+            for c in range(_S):
+                gc = gv[:, c].reshape(tp * sub, g.shape[1])
+                o = _aiter_fused_moe(
+                    gc[:, :nq].contiguous().view(q_s.dtype), ex.w13_weight, ex.w2_weight,
+                    gc[:, nq + nsc + nk:].contiguous().view(torch.float32),
+                    gc[:, nq + nsc:nq + nsc + nk].contiguous().view(torch.int32),
+                    expert_mask=getattr(ex.dispatcher, "expert_mask_gpu", None),
+                    activation=ActivationType.Silu, quant_type=QuantType.per_128x128,
+                    w1_scale=ex.w13_weight_scale, w2_scale=ex.w2_weight_scale,
+                    a1_scale=gc[:, nq:nq + nsc].contiguous().view(sc_s.dtype), dtype=torch.bfloat16,
+                )
+                rc = torch.empty((sub, o.shape[1]), dtype=o.dtype, device=o.device)
+                works.append((dist.reduce_scatter_tensor(rc, o, group=pg, async_op=True), o))
+                rs.append(rc)
+            for wk, _o in works:
+                wk.wait()
+            r = torch.cat(rs, 0)
+            cur.wait_stream(side)
+            sh.record_stream(cur)
+            r += sh
+            return r
+        q = g[:, :nq].contiguous().view(q_s.dtype)
+        sc = g[:, nq:nq + nsc].contiguous().view(sc_s.dtype)
+        idsf = g[:, nq + nsc:nq + nsc + nk].contiguous().view(torch.int32)
+        if _K2H_EXP_COUNT:
+            _k2h_count_experts(self, idsf)
+        wf = g[:, nq + nsc + nk:].contiguous().view(torch.float32)
+        ex = self.experts
+        out = _aiter_fused_moe(
+            q, ex.w13_weight, ex.w2_weight, wf, idsf,
+            expert_mask=getattr(ex.dispatcher, "expert_mask_gpu", None),
+            activation=ActivationType.Silu, quant_type=QuantType.per_128x128,
+            w1_scale=ex.w13_weight_scale, w2_scale=ex.w2_weight_scale,
+            a1_scale=sc, dtype=torch.bfloat16,
+        )
+        if _K2H_SP_OVL:
+            if not _K2H_SIDE_STREAM:
+                _K2H_SIDE_STREAM.append(torch.cuda.Stream())
+            side = _K2H_SIDE_STREAM[0]
+            cur = torch.cuda.current_stream()
+            side.wait_stream(cur)
+            with torch.cuda.stream(side):
+                sh = F.linear(self.shared_experts.act_fn(F.linear(x_s, gu)), dw)
+            x_s.record_stream(side)
+            r = SP.reduce_scatter_token_rows(out)
+            cur.wait_stream(side)
+            sh.record_stream(cur)
+            r += sh
+            return r
+        r = SP.reduce_scatter_token_rows(out)
+        r += sh
+        return r
+
+    def _k2h_decode_forward(self, hidden_states: torch.Tensor):
+        from sglang.srt.models.k2h_fast_router import fast_route
+        from sglang.srt.models.k2h_decode_moe import decode_moe_fused_at
+
+        x = hidden_states.contiguous()
+        lg = getattr(self, "_k2h_pre_logits", None)
+        xq_kw = {}
+        if lg is not None and lg.shape[0] == x.shape[0]:
+            from sglang.kernels.ops.moe.moe_fused_gate import moe_fused_gate
+
+            self._k2h_pre_logits = None
+            pxq = getattr(self, "_k2h_pre_xq", None)
+            self._k2h_pre_xq = None
+            if pxq is not None and pxq[0].shape[0] == x.shape[0]:
+                xq_kw = dict(xq=pxq[0], sx=pxq[1])
+            w, ids = moe_fused_gate(
+                lg, self.gate.bias, self.topk.topk_config.top_k,
+                scoring_func="sigmoid", renormalize=True,
+                routed_scaling_factor=self.router_scaling_factor,
+                apply_routed_scaling_factor_on_output=False,
+            )
+        elif x.shape[0] > _K2H_DEC_MOE_MAXM and _K2H_ROUTE_Q:
+            from sglang.srt.models.k2h_fast_router import fast_route_q
+            from sglang.srt.models.k2h_dmoe_eg import decode_moe_eg
+
+            if _K2H_SKR_EG and _K2H_SKR_EG_MIN < x.shape[0] <= _K2H_SKR_MAXM:
+                from sglang.srt.models.k2h_skinny import skinny_route
+
+                # split-K router + fused gate + 1x128 fp8 quant of x
+                w, ids, _, xq, sx = skinny_route(
+                    x.contiguous(), self.gate.weight, self.gate.bias,
+                    self.topk.topk_config.top_k, self.router_scaling_factor,
+                    apply_scale=False, quant=True, **_K2H_SKR_CFG,
+                )
+            else:
+                # router GEMV also emits the 1x128 fp8 quant of x for the expert-grouped MoE
+                w, ids, _, xq, sx = fast_route_q(
+                    x, self.gate.weight, self.gate.bias, self.topk.topk_config.top_k,
+                    self.router_scaling_factor, apply_scale=False,
+                )
+            ex = self.experts
+            return decode_moe_eg(
+                x, ids, w, ex.w13_weight, ex.w13_weight_scale, ex.w2_weight, ex.w2_weight_scale,
+                self._k2h_e0, self.shared_experts.gate_up_proj.weight,
+                self.shared_experts.down_proj.weight, xq=xq, sx=sx, **_K2H_EG_CFG,
+            )
+        else:
+            w, ids, _ = fast_route(
+                x, self.gate.weight, self.gate.bias, self.topk.topk_config.top_k,
+                self.router_scaling_factor, apply_scale=False,
+            )
+        ex = self.experts
+        if x.shape[0] > _K2H_DEC_MOE_MAXM:
+            from sglang.srt.models.k2h_dmoe_eg import decode_moe_eg
+
+            return decode_moe_eg(
+                x, ids, w, ex.w13_weight, ex.w13_weight_scale, ex.w2_weight, ex.w2_weight_scale,
+                self._k2h_e0, self.shared_experts.gate_up_proj.weight,
+                self.shared_experts.down_proj.weight, **xq_kw, **_K2H_EG_CFG,
+            )
+        return decode_moe_fused_at(
+            x, ids, w, ex.w13_weight, ex.w13_weight_scale, ex.w2_weight, ex.w2_weight_scale,
+            self._k2h_e0, self.shared_experts.gate_up_proj.weight,
+            self.shared_experts.down_proj.weight,
+            **(_K2H_DM_CFG1 if x.shape[0] == 1 else _K2H_DM_CFG2),
+        )
+
     def _forward_router_experts(self, hidden_states: torch.Tensor):
+        if (
+            _K2H_FAST_ROUTER
+            and hidden_states.is_cuda
+            and 0 < hidden_states.shape[0] <= 8
+            and self.gate.source_router_gemm_partitions is None
+            and self.gate.bias is not None
+            and self.topk.topk_config.scoring_func == "sigmoid"
+            and self.topk.topk_config.renormalize
+        ):
+            from sglang.srt.layers.moe.topk import StandardTopKOutput
+            from sglang.srt.models.k2h_fast_router import fast_route
+
+            folded = getattr(self, "_k2h_scale_folded", False)
+            w, ids, logits = fast_route(
+                hidden_states.contiguous(),
+                self.gate.weight,
+                self.gate.bias,
+                self.topk.topk_config.top_k,
+                self.router_scaling_factor,
+                apply_scale=(not folded) and self.router_scaling_factor != 1.0,
+            )
+            return self.experts(hidden_states, StandardTopKOutput(w, ids, logits))
+        if (
+            _K2H_FAST_ROUTER
+            and hidden_states.is_cuda
+            and 8 < hidden_states.shape[0] <= _K2H_SKR_MAXM
+            and hidden_states.dtype == torch.bfloat16
+            and self.gate.weight.dtype == torch.bfloat16
+            and self.gate.source_router_gemm_partitions is None
+            and self.gate.bias is not None
+            and self.topk.topk_config.scoring_func == "sigmoid"
+            and self.topk.topk_config.renormalize
+        ):
+            from sglang.srt.layers.moe.topk import StandardTopKOutput
+            from sglang.srt.models.k2h_skinny import skinny_route
+
+            folded = getattr(self, "_k2h_scale_folded", False)
+            # split-K router GEMM whose reduce runs the sigmoid/bias top-k gate
+            hs = hidden_states.contiguous()
+            r = skinny_route(
+                hs, self.gate.weight, self.gate.bias,
+                self.topk.topk_config.top_k, self.router_scaling_factor,
+                apply_scale=(not folded) and self.router_scaling_factor != 1.0,
+                quant=bool(_K2H_SKR_Q), **_K2H_SKR_CFG,
+            )
+            w, ids, logits = r[:3]
+            if _K2H_SKR_Q:
+                # 1x128 fp8 quant of x for the aiter MoE runner (bit-exact with aiter's quant)
+                from sglang.srt.layers.moe.moe_runner import aiter as _k2h_ar
+
+                _k2h_ar._K2H_PREQ[0] = (hs.data_ptr(), r[3], r[4])
+            return self.experts(hs, StandardTopKOutput(w, ids, logits))
         router_logits = self.gate(hidden_states)
-        topk_output = self.topk.forward_native(hidden_states, router_logits)
+        if _K2H_FUSED_TOPK:
+            topk_output = self.topk(hidden_states, router_logits)
+        else:
+            topk_output = self.topk.forward_native(hidden_states, router_logits)
         # Apply router scaling factor after renormalization
         # TopK output is a NamedTuple (immutable), so we must replace it
-        if self.router_scaling_factor != 1.0:
+        if self.router_scaling_factor != 1.0 and not getattr(
+            self, "_k2h_scale_folded", False
+        ):
             topk_output = topk_output._replace(
                 topk_weights=topk_output.topk_weights * self.router_scaling_factor
             )
@@ -1049,12 +1491,49 @@ class XllmSparseMoeBlock(nn.Module):
         ):
             return self._forward_deepep(hidden_states, forward_batch)
 
+        if _K2H_DECODE_MOE and 0 < num_tokens <= max(_K2H_DEC_MOE_MAXM, _K2H_DEC_EG_MAXM) and self._k2h_decode_ok():
+            return self._k2h_decode_forward(hidden_states).view(num_tokens, hidden_dim)
         if hidden_states.shape[0] == 0:
             shared_output = None
             topk_output = self.topk.empty_topk_output(
                 hidden_states.device,
             )
             final_hidden_states = self.experts(hidden_states, topk_output)
+        elif (
+            _K2H_SHARED_STREAM
+            and self.shared_experts is not None
+            and num_tokens <= 64
+            and torch.cuda.is_current_stream_capturing()
+        ):
+            # Routed experts on the main stream, shared expert overlapped on an
+            # alt stream (graph capture only, so no allocator stream hazards).
+            cur = torch.cuda.current_stream()
+            alt = _k2h_alt_stream()
+            alt.wait_stream(cur)
+            final_hidden_states = self._forward_router_experts(hidden_states)
+            with torch.cuda.stream(alt):
+                shared_output = self._forward_shared_experts(hidden_states)
+            cur.wait_stream(alt)
+        elif (
+            _K2H_MOE_OVL >= 2
+            and num_tokens >= _K2H_MOE_OVL_MIN
+            and not torch.cuda.is_current_stream_capturing()
+            and get_parallel().tp_size > 1
+        ):
+            out = self._k2h_moe_overlap(hidden_states, _K2H_MOE_OVL).view(num_tokens, hidden_dim)
+            out._k2h_reduced = True
+            return out
+        elif (
+            _K2H_SHDN_ADD
+            and self.shared_experts is not None
+            and 4 < num_tokens <= _K2H_SKR_MAXM
+            and hidden_states.dtype == torch.bfloat16
+        ):
+            # routed first; the shared expert's down GEMM accumulates into the routed output
+            final_hidden_states = self._forward_router_experts(hidden_states)
+            return self.shared_experts(hidden_states, add_to=final_hidden_states).view(
+                num_tokens, hidden_dim
+            )
         else:
             shared_output = self._forward_shared_experts(hidden_states)
             final_hidden_states = self._forward_router_experts(hidden_states)
@@ -1063,6 +1542,40 @@ class XllmSparseMoeBlock(nn.Module):
             final_hidden_states += shared_output
 
         return final_hidden_states.view(num_tokens, hidden_dim)
+
+    def _k2h_moe_piece(self, h):
+        shared_output = self._forward_shared_experts(h)
+        out = self._forward_router_experts(h)
+        if shared_output is not None:
+            out += shared_output
+        return out
+
+    def _k2h_moe_overlap(self, x, k):
+        global _K2H_COMM_STREAM
+        from sglang.srt.distributed import tensor_model_parallel_all_reduce
+
+        if _K2H_COMM_STREAM is None:
+            _K2H_COMM_STREAM = torch.cuda.Stream()
+        comm = _K2H_COMM_STREAM
+        main = torch.cuda.current_stream()
+        T = x.shape[0]
+        step = -(-T // k)
+        step = -(-step // 64) * 64
+        outs = []
+        s = 0
+        while s < T:
+            e = min(T, s + step)
+            o = self._k2h_moe_piece(x[s:e])
+            comm.wait_stream(main)
+            with torch.cuda.stream(comm):
+                o.record_stream(comm)
+                r = tensor_model_parallel_all_reduce(o)
+            outs.append(r)
+            s = e
+        main.wait_stream(comm)
+        for r in outs:
+            r.record_stream(main)
+        return torch.cat(outs)
 
 
 class XllmAttention(nn.Module):
@@ -1137,6 +1650,18 @@ class XllmAttention(nn.Module):
             rope_scaling=rope_scaling,
             is_neox_style=True,
         )
+        self.k2h_perm_rope = self.use_xllm_partial_rope and _k2h_perm_rope_ok(
+            self.head_dim, rope_head_dim
+        )
+        if self.k2h_perm_rope:
+            self.rotary_emb = get_rope(
+                self.head_dim,
+                rotary_dim=rope_head_dim,
+                max_position=max_position_embeddings,
+                base=rope_theta,
+                rope_scaling=rope_scaling,
+                is_neox_style=True,
+            )
         self.attn = RadixAttention(
             self.num_heads,
             self.head_dim,
@@ -1192,10 +1717,97 @@ class XllmAttention(nn.Module):
         hidden_states: torch.Tensor,
         forward_batch: ForwardBatch,
     ) -> torch.Tensor:
-        qkv, _ = self.qkv_proj(hidden_states)
+        if _K2H_SP_ATTN and _k2h_sp_moe():
+            return self._k2h_sp_attn_forward(positions, hidden_states, forward_batch)
+        pq = getattr(self, "_k2h_pre_qkv", None)
+        if pq is not None:
+            self._k2h_pre_qkv = None
+            if pq.shape[0] == hidden_states.shape[0]:
+                q, k, v = pq.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
+                attn_output = self.attn(q, k, v, forward_batch, save_kv_cache=False)
+                output, _ = self.o_proj(attn_output)
+                return output
+        if (
+            _K2H_QKV_ROPE
+            and getattr(self, "k2h_perm_rope", False)
+            and isinstance(hidden_states, torch.Tensor)
+            and hidden_states.dtype == torch.bfloat16
+            and 0 < hidden_states.shape[0] <= max(2, _K2H_DEC_QKV_MAXM)
+            and self.qkv_proj.weight.dtype == torch.bfloat16
+            and getattr(self.qkv_proj, "bias", None) is None
+            and forward_batch.forward_mode.is_decode()
+        ):
+            kb, vb = self._k2h_kv_bufs()
+            if kb is not None:
+                from sglang.srt.models.k2h_qkv_rope import qkv_rope_store
+
+                M = hidden_states.shape[0]
+                if M > 2:
+                    from sglang.srt.models.k2h_dec_m import qkv_rope_store_m as qkv_rope_store
+                qkv = qkv_rope_store(
+                    hidden_states.contiguous(), self.qkv_proj.weight, positions,
+                    self.rotary_emb.cos_sin_cache_as(hidden_states.dtype),
+                    forward_batch.out_cache_loc, kb, vb, self.num_heads,
+                    self.num_kv_heads, self.head_dim, self.rotary_emb.rotary_dim,
+                    bk=(2048 if M <= 4 else 512), warps=4, hc=1,
+                )
+                q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
+                attn_output = self.attn(q, k, v, forward_batch, save_kv_cache=False)
+                output, _ = self.o_proj(attn_output)
+                return output
+        if (
+            _K2H_SKQ_MAXM
+            and isinstance(hidden_states, torch.Tensor)
+            and hidden_states.dtype == torch.bfloat16
+            and _K2H_DEC_QKV_MAXM < hidden_states.shape[0] <= _K2H_SKQ_MAXM
+            and self.qkv_proj.weight.dtype == torch.bfloat16
+            and getattr(self.qkv_proj, "bias", None) is None
+            and forward_batch.forward_mode.is_decode()
+        ):
+            from sglang.srt.models.k2h_skinny import skinny_linear, skinny_qkv_rope_kv
+
+            kb, vb = (
+                self._k2h_kv_bufs()
+                if _K2H_ROPE_KV and getattr(self, "k2h_perm_rope", False)
+                else (None, None)
+            )
+            if kb is not None:
+                # split-K GEMM whose reduce also applies rope and stores K/V
+                qkv = skinny_qkv_rope_kv(
+                    hidden_states.contiguous(), self.qkv_proj.weight, positions,
+                    self.rotary_emb.cos_sin_cache_as(hidden_states.dtype),
+                    forward_batch.out_cache_loc, kb, vb, self.num_heads, self.num_kv_heads,
+                    self.head_dim, self.rotary_emb.rotary_dim, **_K2H_SKQ_CFG,
+                )
+                q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
+                attn_output = self.attn(q, k, v, forward_batch, save_kv_cache=False)
+                output, _ = self.o_proj(attn_output)
+                return output
+            # small-M split-K GEMM (hipBLASLt picks an under-parallel tile at M 5..32)
+            qkv = skinny_linear(hidden_states.contiguous(), self.qkv_proj.weight, **_K2H_SKQ_CFG)
+        else:
+            qkv, _ = self.qkv_proj(hidden_states)
         q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
 
-        if self.use_xllm_partial_rope:
+        if (
+            _K2H_ROPE_KV
+            and getattr(self, "k2h_perm_rope", False)
+            and forward_batch.forward_mode.is_decode()
+        ):
+            kb, vb = self._k2h_kv_bufs()
+            if kb is not None:
+                from sglang.srt.models.k2h_rope_kv import rope_and_store_kv
+
+                rope_and_store_kv(
+                    positions, q, k, v, self.rotary_emb.cos_sin_cache_as(q.dtype),
+                    forward_batch.out_cache_loc, kb, vb, self.num_heads,
+                    self.num_kv_heads, self.head_dim, self.rotary_emb.rotary_dim,
+                )
+                attn_output = self.attn(q, k, v, forward_batch, save_kv_cache=False)
+                output, _ = self.o_proj(attn_output)
+                return output
+
+        if self.use_xllm_partial_rope and not self.k2h_perm_rope:
             q, k = self._apply_partial_rope(positions, q, k)
         else:
             q, k = self.rotary_emb(positions, q, k)
@@ -1203,6 +1815,67 @@ class XllmAttention(nn.Module):
         attn_output = self.attn(q, k, v, forward_batch)
         output, _ = self.o_proj(attn_output)
         return output
+
+    def _k2h_full_w(self):
+        w = getattr(self, "_k2h_attn_full", None)
+        if w is None:
+            from sglang.srt.distributed import get_tp_group
+
+            g = get_tp_group()
+            wqkv = g.all_gather(self.qkv_proj.weight.contiguous(), dim=0).contiguous()
+            wo = g.all_gather(self.o_proj.weight.contiguous(), dim=-1).contiguous()
+            w = self._k2h_attn_full = (wqkv, wo)
+        return w
+
+    def _k2h_sp_attn_forward(self, positions, x_s, forward_batch):
+        import torch.distributed as dist
+
+        from sglang.srt.distributed import get_tp_group
+        from sglang.srt.layers import layernorm_sp as SP
+
+        g = get_tp_group()
+        tp = g.world_size
+        T = SP.sp_num_tokens()
+        wqkv, wo = self._k2h_full_w()
+        ts = x_s.shape[0]
+        cw = self.q_size + 2 * self.kv_size
+        qkv_s = F.linear(x_s, wqkv)
+        send = qkv_s.view(ts, tp, cw).transpose(0, 1).contiguous()
+        recv = torch.empty_like(send)
+        dist.all_to_all_single(recv, send, group=g.device_group)
+        qkv = recv.view(tp * ts, cw)[:T]
+        q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
+        if self.use_xllm_partial_rope and not self.k2h_perm_rope:
+            q, k = self._apply_partial_rope(positions, q, k)
+        else:
+            q, k = self.rotary_emb(positions, q, k)
+        ao = self.attn(q, k, v, forward_batch)
+        hw = ao.shape[1]
+        aop = ao.new_zeros((tp * ts, hw))
+        aop[:T] = ao
+        recv2 = torch.empty_like(aop)
+        dist.all_to_all_single(recv2, aop, group=g.device_group)
+        o_in = recv2.view(tp, ts, hw).transpose(0, 1).reshape(ts, tp * hw)
+        return F.linear(o_in, wo)
+
+    def _k2h_kv_bufs(self):
+        from sglang.srt.model_executor.forward_context import get_kv_layers
+
+        kv = get_kv_layers().read(self.attn.layer_id)
+        kb, vb = kv.key(), kv.value()
+        ok = (
+            kb.dtype == torch.bfloat16
+            and vb.dtype == torch.bfloat16
+            and kb.dim() == 3
+            and kb.shape[1:] == (self.num_kv_heads, self.head_dim)
+            and vb.shape == kb.shape
+            and kb.is_contiguous()
+            and vb.is_contiguous()
+            and getattr(self.attn, "k_scale", None) is None
+            and self.rotary_emb.is_neox_style
+            and hasattr(self.rotary_emb, "cos_sin_cache_as")
+        )
+        return (kb, vb) if ok else (None, None)
 
 
 class _XllmMoVAAttentionBase(nn.Module):
@@ -1417,6 +2090,41 @@ class XllmMoVAAttention(_XllmMoVAAttentionBase):
         return self.v_experts(hidden_states, routing_weights, selected_values)
 
 
+_K2H_SP_SPLIT = int(os.environ.get("K2H_SP_SPLIT", "1"))
+_K2H_SP_SPLIT_MIN = int(os.environ.get("K2H_SP_SPLIT_MIN", "16384"))
+_K2H_SP_PADMASK = os.environ.get("K2H_SP_PADMASK", "0") == "1"
+
+
+_K2H_PM_LOG = []
+
+
+def _k2h_sp_padmask(x_s):
+    x_s = x_s.contiguous()
+    if not _K2H_SP_PADMASK or not torch.cuda.is_current_stream_capturing():
+        return x_s
+    from sglang.srt.distributed import get_tp_group
+    from sglang.srt.model_executor.runner_utils.forward_batch import get_forward_batch
+
+    fb = get_forward_batch()
+    n = getattr(fb, "num_token_non_padded", None) if fb is not None else None
+    if not _K2H_PM_LOG:
+        _K2H_PM_LOG.append(1)
+        print(f"[k2h] sp padmask n={None if n is None else (n.shape, n.dtype)} "
+              f"sharded={getattr(fb, 'attn_tp_sequence_sharded', None)} ts={x_s.shape[0]}", flush=True)
+    if n is None:
+        return x_s
+    ts = x_s.shape[0]
+    r = get_tp_group().rank_in_group
+    idx = torch.arange(r * ts, (r + 1) * ts, device=x_s.device, dtype=torch.int32)
+    return x_s * (idx < n).to(x_s.dtype).unsqueeze(1)
+
+
+def _k2h_sp_moe():
+    from sglang.srt.runtime_context import get_forward
+
+    return bool(get_forward().sp_active)
+
+
 class XllmDecoderLayer(nn.Module):
     def __init__(
         self,
@@ -1543,6 +2251,12 @@ class XllmDecoderLayer(nn.Module):
         hidden_states: torch.Tensor,
         forward_batch: ForwardBatch,
     ) -> torch.Tensor:
+        if _K2H_NORM_ROUTER and not hasattr(self, "_k2h_nr"):
+            self._k2h_install_norm_router()
+        if _K2H_NORM_QKV:
+            if not hasattr(self, "_k2h_nq"):
+                self._k2h_install_norm_qkv()
+            self.self_attn._k2h_ctx = (positions, forward_batch)
         hidden_states = self.attn_boundary.prepare(hidden_states, forward_batch)
 
         if hidden_states.shape[0] != 0:
@@ -1557,11 +2271,162 @@ class XllmDecoderLayer(nn.Module):
 
         if isinstance(self.mlp, XllmMLP):
             hidden_states = self.mlp(hidden_states)
+        elif _k2h_sp_moe():
+            from sglang.srt.layers import layernorm_sp
+
+            if os.environ.get("K2H_SP_MOE2", "0") == "1":
+                hidden_states = self.mlp._k2h_sp_forward(hidden_states)
+            else:
+                hidden_states = layernorm_sp.run_replicated_token_rows(
+                    hidden_states,
+                    lambda full: self.mlp(full, forward_batch),
+                    output_is_tp_partial=True,
+                )
         else:
             hidden_states = self.mlp(hidden_states, forward_batch)
         hidden_states = self.ffn_boundary.finish(hidden_states, forward_batch)
 
         return hidden_states
+
+
+def _k2h_install_norm_router_impl(layer):
+    layer._k2h_nr = True
+    mlp = layer.mlp
+    norm = layer.post_attention_layernorm
+    if not isinstance(mlp, XllmSparseMoeBlock) or type(norm) is not RMSNorm:
+        return
+    if mlp.gate.bias is None or mlp.gate.weight.dtype != torch.bfloat16:
+        return
+    if getattr(mlp.gate, "source_router_gemm_partitions", None) is not None:
+        return
+    from sglang.srt.models.k2h_norm_router import addnorm_router
+
+    orig = norm.forward
+
+    def fwd(*args, **kw):
+        mlp._k2h_pre_logits = None
+        mlp._k2h_pre_xq = None
+        if (
+            len(args) in (2, 3)
+            and all(v is None for v in kw.values())
+            and (len(args) == 2 or args[2] is None)
+        ):
+            x, residual = args[0], args[1]
+            if (
+                isinstance(x, torch.Tensor)
+                and isinstance(residual, torch.Tensor)
+                and x.dim() == 2
+                and 0 < x.shape[0] <= max(2, _K2H_DEC_NR_MAXM, _K2H_NRQ_MAXM)
+                and x.shape == residual.shape
+                and x.dtype == torch.bfloat16
+                and residual.dtype == torch.bfloat16
+                and x.shape[1] % 2048 == 0
+            ):
+                if x.shape[0] > max(2, _K2H_DEC_NR_MAXM):
+                    if not (x.shape[0] <= _K2H_DEC_EG_MAXM and mlp._k2h_decode_ok()):
+                        return orig(*args, **kw)
+                    from sglang.srt.models.k2h_fast_router import addnorm_router_q
+
+                    # add + RMSNorm + router GEMV + fp8 quant of the normed rows, one launch
+                    out, rout, logits, xq, sx = addnorm_router_q(
+                        x.contiguous(), residual.contiguous(), norm.weight.data,
+                        norm.variance_epsilon, mlp.gate.weight,
+                    )
+                    mlp._k2h_pre_logits = logits
+                    mlp._k2h_pre_xq = (xq, sx)
+                    return out, rout
+                if x.shape[0] <= 2:
+                    out, rout, logits = addnorm_router(
+                        x.contiguous(), residual.contiguous(), norm.weight.data,
+                        norm.variance_epsilon, mlp.gate.weight,
+                        block_e=1, bk=2048, warps=4,
+                    )
+                else:
+                    from sglang.srt.models.k2h_dec_m import addnorm_router_m
+
+                    out, rout, logits = addnorm_router_m(
+                        x.contiguous(), residual.contiguous(), norm.weight.data,
+                        norm.variance_epsilon, mlp.gate.weight, bk=2048, warps=4,
+                    )
+                mlp._k2h_pre_logits = logits
+                return out, rout
+        return orig(*args, **kw)
+
+    norm.forward = fwd
+
+
+XllmDecoderLayer._k2h_install_norm_router = _k2h_install_norm_router_impl
+
+
+def _k2h_install_norm_qkv_impl(layer):
+    layer._k2h_nq = True
+    attn = layer.self_attn
+    norm = layer.input_layernorm
+    if type(norm) is not RMSNorm or not getattr(attn, "k2h_perm_rope", False):
+        return
+    if attn.qkv_proj.weight.dtype != torch.bfloat16 or getattr(attn.qkv_proj, "bias", None) is not None:
+        return
+    from sglang.srt.models.k2h_qkv_rope import qkv_rope_store
+
+    orig = norm.forward
+
+    def fwd(*args, **kw):
+        attn._k2h_pre_qkv = None
+        ctx = getattr(attn, "_k2h_ctx", None)
+        attn._k2h_ctx = None
+        if (
+            ctx is not None
+            and len(args) in (2, 3)
+            and all(v is None for v in kw.values())
+            and (len(args) == 2 or args[2] is None)
+        ):
+            x, residual = args[0], args[1]
+            positions, fb = ctx
+            if (
+                isinstance(x, torch.Tensor)
+                and isinstance(residual, torch.Tensor)
+                and x.dim() == 2
+                and 0 < x.shape[0] <= max(2, _K2H_DEC_QKV_MAXM)
+                and x.shape == residual.shape
+                and x.dtype == torch.bfloat16
+                and residual.dtype == torch.bfloat16
+                and x.shape[1] % 2048 == 0
+                and positions.shape[0] == x.shape[0]
+                and fb.forward_mode.is_decode()
+            ):
+                kb, vb = attn._k2h_kv_bufs()
+                if kb is not None:
+                    M = x.shape[0]
+                    if M > 2:
+                        from sglang.srt.models.k2h_dec_m import qkv_rope_store_m
+
+                        qkv, nout, rout = qkv_rope_store_m(
+                            x.contiguous(), attn.qkv_proj.weight, positions,
+                            attn.rotary_emb.cos_sin_cache_as(x.dtype), fb.out_cache_loc, kb, vb,
+                            attn.num_heads, attn.num_kv_heads, attn.head_dim,
+                            attn.rotary_emb.rotary_dim, bk=(2048 if M <= 4 else 512), warps=4,
+                            residual=residual.contiguous(), gamma=norm.weight.data,
+                            eps=norm.variance_epsilon,
+                        )
+                        attn._k2h_pre_qkv = qkv
+                        return nout, rout
+                    qkv, nout, rout = qkv_rope_store(
+                        x.contiguous(), attn.qkv_proj.weight, positions,
+                        attn.rotary_emb.cos_sin_cache_as(x.dtype), fb.out_cache_loc, kb, vb,
+                        attn.num_heads, attn.num_kv_heads, attn.head_dim,
+                        attn.rotary_emb.rotary_dim, bk=2048,
+                        warps=4, hc=1,
+                        residual=residual.contiguous(), gamma=norm.weight.data,
+                        eps=norm.variance_epsilon, fold=_K2H_NORM_QKV_FOLD or M == 2,
+                    )
+                    attn._k2h_pre_qkv = qkv
+                    return nout, rout
+        return orig(*args, **kw)
+
+    norm.forward = fwd
+
+
+XllmDecoderLayer._k2h_install_norm_qkv = _k2h_install_norm_qkv_impl
 
 
 class XllmModel(nn.Module):
@@ -1749,8 +2614,24 @@ class XllmForCausalLM(nn.Module):
             )
 
         params_dict = dict(self.named_parameters(remove_duplicate=False))
+        _hd = getattr(self.config, "head_dim", None)
+        _perm = _hd is not None and _k2h_perm_rope_ok(
+            _hd, getattr(self.config, "rope_head_dim", _hd)
+        )
         for name, loaded_weight in weights:
             checkpoint_name = name
+            if (
+                _perm
+                and (
+                    name.endswith(".self_attn.q_proj.weight")
+                    or name.endswith(".self_attn.k_proj.weight")
+                )
+                and name.replace(".q_proj.", ".qkv_proj.").replace(
+                    ".k_proj.", ".qkv_proj."
+                )
+                in params_dict
+            ):
+                loaded_weight = _k2h_perm_qk_rows(loaded_weight, _hd)
             layer_id = get_layer_id(name)
             if (
                 layer_id is not None
@@ -1872,3 +2753,157 @@ class K2HorizonForCausalLM(XllmForCausalLM):
 
 
 EntryClass = [XllmForCausalLM, K2HorizonForCausalLM]
+
+
+def _k2h_fold_router_scale(model):
+    # out = sum_j (w_j * f) * W2_j(act_j) == sum_j w_j * (f * W2_j)(act_j): fold the
+    # router scaling factor f into the fp32 block scales of w2 once at load time.
+    n = 0
+    for m in model.modules():
+        if not isinstance(m, XllmSparseMoeBlock) or m.router_scaling_factor == 1.0:
+            continue
+        sc = getattr(m.experts, "w2_weight_scale", None)
+        if (
+            sc is None
+            or sc.dtype != torch.float32
+            or getattr(m, "_k2h_scale_folded", False)
+            or get_moe_a2a_backend().is_deepep()
+            or get_moe_a2a_backend().is_mori()
+        ):
+            continue
+        sc.data.mul_(m.router_scaling_factor)
+        m._k2h_scale_folded = True
+        n += 1
+    return n
+
+
+_K2H_EXP_COUNT = os.environ.get("K2H_EXP_COUNT", "")
+_K2H_EXP_CNT = {}
+
+
+def _k2h_count_experts(moe, ids):
+    import torch.distributed as dist
+
+    if dist.get_rank() != 0 or torch.cuda.is_current_stream_capturing():
+        return
+    c = _K2H_EXP_CNT.get(moe.layer_id)
+    if c is None:
+        c = _K2H_EXP_CNT[moe.layer_id] = torch.zeros(
+            moe.gate.weight.shape[0], dtype=torch.int64, device=ids.device
+        )
+    c += torch.bincount(ids.flatten().long(), minlength=c.numel())
+    if moe.layer_id == min(_K2H_EXP_CNT):
+        os.makedirs(_K2H_EXP_COUNT, exist_ok=True)
+        torch.save({k: v.cpu() for k, v in _K2H_EXP_CNT.items()},
+                   os.path.join(_K2H_EXP_COUNT, "counts.pt"))
+
+
+def _k2h_apply_expert_perm(model, path):
+    import torch.distributed as dist
+
+    perm = torch.load(path)
+    moes = [m for m in model.modules() if isinstance(m, XllmSparseMoeBlock)]
+    if not moes:
+        return 0
+    ex0 = moes[0].experts
+    ep, tp = int(ex0.moe_ep_rank), int(getattr(ex0, "moe_tp_rank", 0))
+    ws = dist.get_world_size()
+    info = torch.tensor([ep, tp], dtype=torch.int64, device="cuda")
+    allinfo = [torch.empty_like(info) for _ in range(ws)]
+    dist.all_gather(allinfo, info)
+    allinfo = [tuple(x.tolist()) for x in allinfo]
+    tps = sorted({t for _, t in allinfo})
+    groups = {}
+    for t in tps:
+        ranks = sorted((e, r) for r, (e, tt) in enumerate(allinfo) if tt == t)
+        assert [e for e, _ in ranks] == list(range(len(ranks))), allinfo
+        groups[t] = dist.new_group([r for _, r in ranks])
+    g = groups[tp]
+    n = 0
+    for m in moes:
+        inv = perm.get(m.layer_id)
+        if inv is None:
+            continue
+        inv = torch.as_tensor(inv, dtype=torch.long)
+        E = m.gate.weight.shape[0]
+        assert sorted(inv.tolist()) == list(range(E))
+        invd = inv.to(m.gate.weight.device)
+        m.gate.weight.data.copy_(m.gate.weight.data[invd].clone())
+        if m.gate.bias is not None:
+            m.gate.bias.data.copy_(m.gate.bias.data[invd].clone())
+        ex = m.experts
+        EL = ex.w13_weight.shape[0]
+        mine = invd[ep * EL:(ep + 1) * EL]
+        for name, p in list(ex.named_parameters(recurse=False)):
+            if p.dim() == 0 or p.shape[0] != EL:
+                continue
+            src = p.data.contiguous()
+            raw = src.view(torch.uint8) if src.element_size() == 1 else src
+            out = torch.empty((E,) + tuple(raw.shape[1:]),
+                              dtype=raw.dtype, device=raw.device)
+            dist.all_gather_into_tensor(out, raw, group=g)
+            sel = out[mine].clone()
+            del out
+            p.data.copy_(sel.view(p.dtype) if src.element_size() == 1 else sel)
+            del sel
+        n += 1
+    torch.cuda.synchronize()
+    torch.cuda.empty_cache()
+    return n
+
+
+def _k2h_prebuild_sp(model):
+    n = 0
+    for m in model.modules():
+        if isinstance(m, XllmSparseMoeBlock):
+            d = getattr(m.experts, "dispatcher", None)
+            if (
+                d is not None
+                and getattr(d, "local_expert_mapping", "x") is None
+                and getattr(d, "moe_ep_size", 1) > 1
+                and not getattr(d, "skip_local_expert_mapping", False)
+            ):
+                dev = torch.device("cuda", torch.cuda.current_device())
+                mp = torch.full((d.num_experts,), -1, dtype=torch.int32, device=dev)
+                nl = d.num_local_routed_experts
+                mp[d.moe_ep_rank * nl:(d.moe_ep_rank + 1) * nl] = torch.arange(nl, dtype=torch.int32, device=dev)
+                if d.num_local_shared_experts > 0:
+                    mp[-d.num_local_shared_experts:] = torch.arange(
+                        nl, nl + d.num_local_shared_experts, dtype=torch.int32, device=dev)
+                d.local_expert_mapping = mp
+                if getattr(d, "use_aiter_moe_runner", False):
+                    d.expert_mask_gpu = ((mp >= 0) & (mp < d.num_local_experts)).to(torch.int32)
+                n += 1
+        if os.environ.get("K2H_SP_MOE2", "0") == "1" and isinstance(m, XllmSparseMoeBlock):
+            m._k2h_shared_full()
+            n += 1
+        if _K2H_SP_ATTN and isinstance(m, XllmAttention):
+            m._k2h_full_w()
+            n += 1
+    if n:
+        torch.cuda.synchronize()
+        print(f"[k2h] prebuilt {n} SP full-weight caches", flush=True)
+
+
+def _k2h_wrap_load_weights(cls):
+    if getattr(cls, "_k2h_wrapped", False):
+        return
+    orig = cls.load_weights
+
+    def load_weights(self, weights, *args, **kwargs):
+        out = orig(self, weights, *args, **kwargs)
+        if _K2H_FOLD_SCALE:
+            _k2h_fold_router_scale(self)
+        _k2h_prebuild_sp(self)
+        pp = os.environ.get("K2H_EXP_PERM", "")
+        if pp:
+            nperm = _k2h_apply_expert_perm(self, pp)
+            print(f"[k2h] expert placement applied to {nperm} MoE layers from {pp}", flush=True)
+        return out
+
+    cls.load_weights = load_weights
+    cls._k2h_wrapped = True
+
+
+for _cls in EntryClass if isinstance(EntryClass, (list, tuple)) else [EntryClass]:
+    _k2h_wrap_load_weights(_cls)

@@ -10,6 +10,9 @@ from typing import TYPE_CHECKING, Any, NamedTuple, Optional, Union
 
 import torch
 
+_K2H_PREQ = [None]  # (x data_ptr, xq fp8, sx) from the K2-Horizon fused router
+_K2H_PREQ_LOG = []
+
 from sglang.srt.environ import envs
 from sglang.srt.layers import zero_copy_context
 from sglang.srt.layers.moe.moe_runner.base import (
@@ -332,8 +335,25 @@ class AiterRunnerCore(MoeRunnerCore):
         if activation is None:
             activation = _aiter_activation(self.config)
 
+        hs = runner_input.hidden_states
+        pq = _K2H_PREQ[0]
+        if pq is not None:
+            _K2H_PREQ[0] = None
+            if (
+                hs.dtype == torch.bfloat16
+                and hs.dim() == 2
+                and hs.data_ptr() == pq[0]
+                and hs.shape[0] == pq[1].shape[0]
+                and str(_aiter_quant_type(runner_input.quant_type)).endswith(("per_1x128", "per_128x128"))
+                and "dtype" not in extra
+            ):
+                if not _K2H_PREQ_LOG:
+                    _K2H_PREQ_LOG.append(1)
+                    print(f"[k2h] aiter moe prequant x used M={hs.shape[0]}", flush=True)
+                extra["dtype"] = hs.dtype
+                hs, a1_scale = pq[1], pq[2]
         output = fused_moe(
-            hidden_states=runner_input.hidden_states,
+            hidden_states=hs,
             w1=quant_info.w13_weight,
             w2=quant_info.w2_weight,
             topk_weight=runner_input.topk_weights,

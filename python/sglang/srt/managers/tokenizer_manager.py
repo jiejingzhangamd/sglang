@@ -28,6 +28,8 @@ import socket
 import sys
 import threading
 import time
+
+_K2H_COALESCE_MS = float(os.environ.get("K2H_COALESCE_MS", "0") or 0)
 import traceback
 from array import array
 from collections import deque
@@ -1078,7 +1080,10 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                     state = self.rid_to_state[obj.rid]
                     if obj.return_prompt_token_ids:
                         state.prompt_token_ids = list(tokenized_obj.input_ids)
-                    await self._send_one_request(tokenized_obj)
+                    if _K2H_COALESCE_MS != 0.0:
+                        await self._k2h_coalesced_send(tokenized_obj)
+                    else:
+                        await self._send_one_request(tokenized_obj)
                     async for response in self._wait_one_response(obj, request):
                         yield response
                 else:
@@ -1177,7 +1182,22 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             and input_format == InputFormat.SINGLE_STRING
         )
 
-        if use_async_tokenizer:
+        _k2h_ids = None
+        if (
+            not use_async_tokenizer
+            and not is_cross_encoder
+            and input_format == InputFormat.SINGLE_STRING
+            and os.environ.get("K2H_PAR_TOK", "0") == "1"
+            and isinstance(tokenizer_input[0], str)
+            and len(tokenizer_input[0]) >= int(os.environ.get("K2H_PAR_TOK_MIN_CHARS", "16384"))
+        ):
+            from sglang.srt.managers.k2h_par_tok import par_encode
+
+            _k2h_ids = par_encode(self.tokenizer, tokenizer_input[0])
+        if _k2h_ids is not None:
+            input_ids = [_k2h_ids]
+            token_type_ids = None
+        elif use_async_tokenizer:
             logger.debug("Using async dynamic batch tokenizer for single text")
             result = await self.async_dynamic_batch_tokenizer.encode(
                 tokenizer_input[0], **tokenizer_kwargs
@@ -1978,6 +1998,25 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 and (not self._batch_has_text(batch_size, requests))
             )
         )
+
+    async def _k2h_coalesced_send(self, tokenized_obj):
+        pend = self.__dict__.setdefault("_k2h_pending", [])
+        pend.append(tokenized_obj)
+        if self.__dict__.get("_k2h_flushing", False):
+            return
+        self._k2h_flushing = True
+        try:
+            if _K2H_COALESCE_MS > 0:
+                await asyncio.sleep(_K2H_COALESCE_MS / 1000.0)
+            else:
+                for _ in range(3):
+                    await asyncio.sleep(0)
+        finally:
+            self._k2h_flushing = False
+            batch = pend[:]
+            pend.clear()
+        for t in batch:
+            await self._send_one_request(t)
 
     async def _send_one_request(
         self,
