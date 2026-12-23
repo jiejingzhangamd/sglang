@@ -74,25 +74,27 @@ def _red_rope_kv_kernel(part_ptr, out_ptr, pos_ptr, cs_ptr, loc_ptr, kb_ptr, vb_
     p = tl.load(pos_ptr + t)
     cos = tl.load(cs_ptr + p * cs_stride + i).to(tl.float32)
     sin = tl.load(cs_ptr + p * cs_stride + HALF + i).to(tl.float32)
-    rr = tl.arange(0, D - ROT)
     col = h * D
     pb = part_ptr + (s[:, None] * M + t) * N + col
     x = _rb(tl.sum(tl.load(pb + i[None, :], mask=sm, other=0.0), axis=0))
     y = _rb(tl.sum(tl.load(pb + HALF + i[None, :], mask=sm, other=0.0), axis=0))
-    rest = tl.sum(tl.load(pb + ROT + rr[None, :], mask=sm, other=0.0), axis=0).to(tl.bfloat16)
     xr = (_rb(x * cos) - _rb(y * sin)).to(tl.bfloat16)
     yr = (_rb(y * cos) + _rb(x * sin)).to(tl.bfloat16)
     ob = out_ptr + t * N + col
     tl.store(ob + i, xr)
     tl.store(ob + HALF + i, yr)
-    tl.store(ob + ROT + rr, rest)
+    if ROT < D:
+        rr = tl.arange(0, D - ROT)
+        rest = tl.sum(tl.load(pb + ROT + rr[None, :], mask=sm, other=0.0), axis=0).to(tl.bfloat16)
+        tl.store(ob + ROT + rr, rest)
     if h >= QH:
         kh = h - QH
         loc = tl.load(loc_ptr + t).to(tl.int64)
         kd = kb_ptr + loc * kb_stride + kh * D
         tl.store(kd + i, xr)
         tl.store(kd + HALF + i, yr)
-        tl.store(kd + ROT + rr, rest)
+        if ROT < D:
+            tl.store(kd + ROT + rr, rest)
         d = tl.arange(0, D)
         vcol = (QH + KH + kh) * D
         v = tl.sum(tl.load(part_ptr + (s[:, None] * M + t) * N + vcol + d[None, :], mask=sm,

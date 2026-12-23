@@ -41,8 +41,9 @@ def _rope_kv_kernel(q_ptr, k_ptr, v_ptr, pos_ptr, cs_ptr, loc_ptr, kb_ptr, vb_pt
         kd = kb_ptr + loc * kb_stride + kh * D
         tl.store(kd + i, xr)
         tl.store(kd + HALF + i, yr)
-        r = tl.arange(0, D - ROT)
-        tl.store(kd + ROT + r, tl.load(base + ROT + r))
+        if ROT < D:
+            r = tl.arange(0, D - ROT)
+            tl.store(kd + ROT + r, tl.load(base + ROT + r))
         d = tl.arange(0, D)
         tl.store(vb_ptr + loc * kb_stride + kh * D + d, tl.load(v_ptr + t * v_stride + kh * D + d))
 

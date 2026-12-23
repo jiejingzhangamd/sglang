@@ -19,6 +19,9 @@ from sglang.srt.layers.quantization.compressed_tensors.schemes import (
     CompressedTensorsLinearScheme,
 )
 from sglang.srt.layers.quantization.fp8_utils import (
+    _use_aiter_bpreshuffle_gfx95,
+    aiter_w8a8_block_fp8_linear,
+    use_aiter_triton_gemm_w8a8_tuned_gfx950,
     apply_fp8_linear,
     apply_fp8_ptpc_linear,
     deepgemm_w8a8_block_fp8_linear_with_fallback,
@@ -235,6 +238,24 @@ class CompressedTensorsW8A8Fp8(CompressedTensorsLinearScheme):
                 if scale_reordered is not layer.weight_scale.data:
                     with torch.no_grad():
                         layer.weight_scale.set_(scale_reordered)
+            # aiter_w8a8_block_fp8_linear on gfx95 runs the bpreshuffle CK GEMM,
+            # which reads the weight in the (16, 16) shuffled layout; mirror the
+            # Fp8LinearMethod preshuffle so compressed-tensors checkpoints are
+            # served correctly.
+            if (
+                _use_aiter_bpreshuffle_gfx95
+                and self.w8a8_block_fp8_linear is aiter_w8a8_block_fp8_linear
+                and not getattr(layer, "keep_plain_weight_layout", False)
+                and not getattr(layer, "aiter_bpreshuffled", False)
+            ):
+                n, k = layer.weight.shape
+                if not use_aiter_triton_gemm_w8a8_tuned_gfx950(n, k):
+                    with torch.no_grad():
+                        t = shuffle_weight(layer.weight.data, (16, 16))
+                        layer.weight.data.copy_(t)
+                        del t
+                    layer.aiter_bpreshuffled = True
+                    layer.weight.is_shuffled = True
 
         else:
             raise ValueError(f"Unknown quantization strategy {self.strategy}")
@@ -319,6 +340,23 @@ class CompressedTensorsW8A8Fp8(CompressedTensorsLinearScheme):
                 compressed_tensor_quant=True,
                 pre_quant_output_dtype=out_dtype,
             )
+        if (
+            self.weight_block_size is not None
+            and getattr(layer, "k2h_fp8_skinny", False)
+            and bias is None
+        ):
+            from sglang.srt.models.k2h_fp8_skinny import (
+                fp8_skinny_eligible,
+                fp8_skinny_linear,
+            )
+
+            if fp8_skinny_eligible(layer, x):
+                out = fp8_skinny_linear(
+                    x, layer.weight, layer.weight_scale,
+                    shuffled=getattr(layer, "aiter_bpreshuffled", False),
+                    defer=getattr(layer, "k2h_defer_reduce", 0) if output is None else 0,
+                )
+                return out if output is None else output.copy_(out)
         if self.weight_block_size is not None:
             return self._block_fp8_linear_into(
                 output,

@@ -717,6 +717,14 @@ class GroupCoordinator:
         """
         if getattr(input_, "_k2h_reduced", False):
             return input_
+        if self.world_size > 1 and input_.dim() == 2 and input_.shape[0] <= 16:
+            from sglang.srt.models import k2h_fp8_skinny
+
+            # a deferred split-K decode output: its norm does the fused all-reduce
+            if k2h_fp8_skinny.DEFER[0] is not None and k2h_fp8_skinny.defer_all_reduce(
+                input_, self
+            ):
+                return input_
         # Bypass the function if we are using only 1 GPU.
         if self.world_size == 1:
             return input_

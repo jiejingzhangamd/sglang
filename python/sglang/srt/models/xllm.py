@@ -184,6 +184,13 @@ class XllmGroupRMSNorm(nn.Module):
         )
 
     def forward(self, hidden_states, residual=None, post_residual_addition=None):
+        if _K2H and post_residual_addition is None and hidden_states.is_cuda:
+            from sglang.srt.models.k2h_group_norm import group_rmsnorm
+
+            return group_rmsnorm(
+                hidden_states, self.weight, self.n_groups, self.variance_epsilon,
+                residual=residual, zero_centered=self.zero_centered,
+            )
         if residual is not None:
             hidden_states = hidden_states + residual
             residual = hidden_states
@@ -887,6 +894,19 @@ def permute_to_hf(x):
     return x.reshape(*x.shape[:-1], -1, 2).transpose(-1, -2).reshape(*x.shape[:-1], -1)
 
 
+def _k2h_row_linear(layer, x):
+    """Row-parallel linear; marked bf16 weights take the skinny kernel at decode
+    (marked fp8 ones get there through their quantization scheme)."""
+    if getattr(layer, "k2h_fp8_skinny", False) and layer.weight.dtype == torch.bfloat16:
+        from sglang.srt.models.k2h_fp8_skinny import fp8_skinny_eligible, fp8_skinny_linear
+
+        if fp8_skinny_eligible(layer, x):
+            return fp8_skinny_linear(
+                x, layer.weight, None, defer=getattr(layer, "k2h_defer_reduce", 0)
+            )
+    return layer(x)[0]
+
+
 class XllmMLP(nn.Module):
     def __init__(
         self,
@@ -928,6 +948,30 @@ class XllmMLP(nn.Module):
         x,
         add_to=None,
     ):
+        gp = self.gate_up_proj
+        if (
+            getattr(gp, "k2h_fp8_skinny", False)
+            and isinstance(x, torch.Tensor)
+            and getattr(gp, "bias", None) is None
+            and type(self.act_fn).__name__ == "SiluAndMul"
+        ):
+            from sglang.srt.models.k2h_fp8_skinny import (
+                fp8_skinny_eligible,
+                fp8_skinny_linear_act,
+                skinny_scale,
+            )
+
+            if x.shape[0] > 0 and fp8_skinny_eligible(gp, x):
+                # split-K fp8 gate_up GEMM whose reduce applies SiluAndMul
+                a = fp8_skinny_linear_act(
+                    x, gp.weight, skinny_scale(gp),
+                    shuffled=getattr(gp, "aiter_bpreshuffled", False),
+                )
+                x = _k2h_row_linear(self.down_proj, a)
+                if add_to is not None:
+                    add_to += x
+                    return add_to
+                return x
         w = self.gate_up_proj.weight
         if (
             _K2H_SKR_MAXM
@@ -1653,7 +1697,12 @@ class XllmAttention(nn.Module):
         hidden_states: torch.Tensor,
         forward_batch: ForwardBatch,
     ) -> torch.Tensor:
-        if _K2H_SP_ATTN and _k2h_sp_moe():
+        if (
+            _K2H_SP_ATTN
+            and _k2h_sp_moe()
+            and self.qkv_proj.weight.dtype == torch.bfloat16
+            and self.o_proj.weight.dtype == torch.bfloat16
+        ):
             return self._k2h_sp_attn_forward(positions, hidden_states, forward_batch)
         pq = getattr(self, "_k2h_pre_qkv", None)
         if pq is not None:
@@ -1663,6 +1712,34 @@ class XllmAttention(nn.Module):
                 attn_output = self.attn(q, k, v, forward_batch, save_kv_cache=False)
                 output, _ = self.o_proj(attn_output)
                 return output
+        qp = self.qkv_proj
+        if (
+            getattr(qp, "k2h_fp8_skinny", False)
+            and isinstance(hidden_states, torch.Tensor)
+            and 0 < hidden_states.shape[0]
+            and getattr(qp, "bias", None) is None
+            and (getattr(self, "k2h_perm_rope", False) or not self.use_xllm_partial_rope)
+            and forward_batch.forward_mode.is_decode()
+        ):
+            from sglang.srt.models.k2h_fp8_skinny import (
+                fp8_skinny_eligible,
+                fp8_skinny_qkv_rope_kv,
+                skinny_scale,
+            )
+
+            kb, vb = self._k2h_kv_bufs()
+            if kb is not None and fp8_skinny_eligible(qp, hidden_states):
+                # fp8 qkv GEMM whose split-K reduce applies rope and stores K/V
+                qkv = fp8_skinny_qkv_rope_kv(
+                    hidden_states, qp.weight, skinny_scale(qp), positions,
+                    self.rotary_emb.cos_sin_cache_as(hidden_states.dtype),
+                    forward_batch.out_cache_loc, kb, vb, self.num_heads, self.num_kv_heads,
+                    self.head_dim, self.rotary_emb.rotary_dim,
+                    shuffled=getattr(qp, "aiter_bpreshuffled", False),
+                )
+                q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
+                attn_output = self.attn(q, k, v, forward_batch, save_kv_cache=False)
+                return _k2h_row_linear(self.o_proj, attn_output)
         if (
             _K2H_QKV_ROPE
             and getattr(self, "k2h_perm_rope", False)
@@ -2412,6 +2489,21 @@ class XllmModel(nn.Module):
         input_embeds: torch.Tensor = None,
         pp_proxy_tensors: Optional[PPProxyTensors] = None,
     ) -> Union[torch.Tensor, PPProxyTensors]:
+        if _K2H:
+            from sglang.srt.models import k2h_mb_prefill, k2h_sp_prefill
+
+            # long dense TP prefill without cached prefix: token-split attention
+            out = k2h_sp_prefill.try_forward(
+                self, input_ids, positions, forward_batch, input_embeds, pp_proxy_tensors
+            )
+            if out is not None:
+                return out
+            # otherwise overlap each half's all-reduce with the other half
+            out = k2h_mb_prefill.try_forward(
+                self, input_ids, positions, forward_batch, input_embeds, pp_proxy_tensors
+            )
+            if out is not None:
+                return out
         if self.pp_group.is_first_rank:
             if input_embeds is None:
                 hidden_states = self.embed_tokens(input_ids)
@@ -2834,12 +2926,73 @@ def _k2h_prebuild_sp(model):
         if _K2H_SP_MOE2 and isinstance(m, XllmSparseMoeBlock):
             m._k2h_shared_full()
             n += 1
-        if _K2H_SP_ATTN and isinstance(m, XllmAttention):
+        if (
+            _K2H_SP_ATTN
+            and isinstance(m, XllmAttention)
+            and m.qkv_proj.weight.dtype == torch.bfloat16
+            and m.o_proj.weight.dtype == torch.bfloat16
+        ):
             m._k2h_full_w()
             n += 1
     if n:
         torch.cuda.synchronize()
         print(f"[k2h] prebuilt {n} SP full-weight caches", flush=True)
+
+
+def _k2h_mark_fp8_skinny(model):
+    """Route small-M dense block-fp8 linears to the bf16-activation skinny kernel."""
+    n = 0
+    # With grouped norms, o_proj/down_proj outputs feed only the next XllmGroupRMSNorm,
+    # which can take over their split-K reduce, and for hidden <= 4096 also the
+    # all-reduce (7B TP4/TP8 ITL 1.98 -> 1.78 / 1.81 -> 1.66 ms). Measured slower: hidden
+    # 5120 at TP4/TP8, and bf16 3.7B beyond TP2.
+    from sglang.srt.distributed import get_tp_group
+
+    tp = get_tp_group()
+    attn_tp = get_parallel().attn_tp_size
+    gu = getattr(model.model.layers[0].mlp, "gate_up_proj", None)
+    fp8_dense = gu is not None and gu.weight.dtype == torch.float8_e4m3fn
+    fuse_ar = (
+        attn_tp == tp.world_size > 1
+        and model.config.hidden_size <= 4096
+        and (tp.world_size == 2 or fp8_dense)
+    )
+    # bf16 3.7B TP2 64:1024: 496.2 tok/s with 8 splits, 488.2 with 16
+    defer_cap = 16 if attn_tp == 1 or fp8_dense else 8
+    defer_ok = (attn_tp == 1 or fuse_ar) and all(
+        isinstance(l.input_layernorm, XllmGroupRMSNorm)
+        and isinstance(l.post_attention_layernorm, XllmGroupRMSNorm)
+        and isinstance(l.mlp, XllmMLP)
+        for l in model.model.layers
+    ) and isinstance(getattr(model.model, "norm", None), XllmGroupRMSNorm)
+    dense = not (getattr(model.config, "num_experts", 0) or 0) > 0
+    for name, m in model.named_modules():
+        w = getattr(m, "weight", None)
+        fp8_ok = (
+            isinstance(w, torch.Tensor) and w.dim() == 2 and w.dtype == torch.float8_e4m3fn
+            and getattr(m, "weight_block_size", None) == [128, 128]
+            and isinstance(getattr(m, "weight_scale", None), torch.Tensor)
+        )
+        # bf16 dense-model linears take the same kernels (unscaled)
+        bf16_ok = (
+            dense and isinstance(w, torch.Tensor) and w.dim() == 2
+            and w.dtype == torch.bfloat16 and getattr(m, "bias", None) is None
+            and name.endswith(("self_attn.qkv_proj", "self_attn.o_proj",
+                               "mlp.gate_up_proj", "mlp.down_proj"))
+        )
+        if fp8_ok or bf16_ok:
+            m.k2h_fp8_skinny = True
+            if defer_ok and name.endswith(("self_attn.o_proj", "mlp.down_proj")):
+                m.k2h_defer_reduce = defer_cap
+            n += 1
+    if n and defer_ok and fuse_ar:
+        from sglang.srt.models import k2h_fp8_skinny
+        from sglang.srt.models.k2h_ar_norm import ArNorm
+
+        k2h_fp8_skinny.AR_NORM[0] = ArNorm(tp, model.config.hidden_size)
+    if n:
+        print(f"[k2h] skinny decode GEMM enabled on {n} linears"
+              f"{' (fused all-reduce + norm)' if defer_ok and fuse_ar else ''}", flush=True)
 
 
 def _k2h_wrap_load_weights(cls):
@@ -2852,6 +3005,8 @@ def _k2h_wrap_load_weights(cls):
         if _K2H_FOLD_SCALE:
             _k2h_fold_router_scale(self)
         _k2h_prebuild_sp(self)
+        if _K2H:
+            _k2h_mark_fp8_skinny(self)
         pp = os.environ.get("K2H_EXP_PERM", "")
         if pp:
             nperm = _k2h_apply_expert_perm(self, pp)

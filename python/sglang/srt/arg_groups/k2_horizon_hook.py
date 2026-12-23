@@ -28,13 +28,25 @@ def apply_k2_horizon_launch_defaults(server_args: Any) -> None:
         return
     cfg = resolving_view(server_args)
     try:
-        architectures = model_config_of(server_args).hf_config.architectures or []
+        hf_config = model_config_of(server_args).hf_config
     except Exception:
         return
+    architectures = getattr(hf_config, "architectures", None) or []
     if not any(a in K2_HORIZON_ARCHITECTURES for a in architectures):
         return
-
     defaults = {}
+    # Dense family members: only a larger prefill chunk under TP, where the
+    # microbatch prefill hides the all-reduce of long chunks; the rest targets
+    # the MoE model (375B-A23B). One 131072-token chunk beats two at TP2/TP4
+    # (131072:32 c1: 7B TP2 36400 -> 37551, 32B TP4 20705 -> 21473) but not at
+    # TP8 (7B c2 111699 -> 104575).
+    if not (getattr(hf_config, "num_experts", 0) or 0) > 0:
+        if cfg.chunked_prefill_size is None and cfg.tp_size > 1:
+            defaults["chunked_prefill_size"] = 131072 if cfg.tp_size <= 4 else 65536
+            declare_resolution(server_args, "k2_horizon_launch_defaults", **defaults)
+            logger.info("K2-Horizon launch defaults: %s", defaults)
+        return
+
     if cfg.moe_runner_backend == "auto":
         defaults["moe_runner_backend"] = "aiter"
     if cfg.chunked_prefill_size is None:
